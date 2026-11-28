@@ -327,6 +327,7 @@ Recent Bets:
 ### 4. STRICT TIER 1 & TIER 2 ONLY + MARQUEE BEST-BET RULES (10 HARD MANDATES):
 1. **STRICT TIER 1 & TIER 2 ONLY (`>= 78%` CONFIDENCE FLOOR — ZERO LOW-CONFIDENCE OR PASS ROWS):**
    - **ONLY** include plays scoring **Tier 1 (`88%–99%`)** or **Tier 2 (`78%–87%`)** from the pre-computed `[CONFIDENCE METER: XX% ...]` and `[MARQUEE BEST BET]` tags in Section 3.
+   - **DETERMINISTIC SCORE ANCHOR (ZERO INFLATION):** Copy the exact `[CONFIDENCE METER: XX%]` score from Section 3 verbatim (adjust by at most `-5%` to `+3%` ONLY for verified breaking injury/lineup news; NEVER invent extra bonus points or inflate single-book player props past `75%`).
    - **NEVER** include any play below `78%` (no Tier 3, no leans, no `PASS` rows). If a window has no `78%+` play, simply omit that window.
    - Cover remaining upcoming games strictly after `{est_now.strftime('%I:%M %p EST').lstrip('0')}` in chronological order.
    - {league_rule}
@@ -400,7 +401,7 @@ Bankroll: $XX.XX | Pending: $XX.XX | Available: $XX.XX
                         print(msg)
                         model_errors.append(msg)
                         continue
-                    return _filter_and_size_gemini_slate(txt, ledger_meta)
+                    return _filter_and_size_gemini_slate(txt, ledger_meta, intel_text=intel_text)
             except Exception as exc:
                 err_s = f"{model_id}: {type(exc).__name__}: {str(exc)[:140]}"
                 print(f"Model {err_s}")
@@ -420,9 +421,87 @@ Bankroll: $XX.XX | Pending: $XX.XX | Available: $XX.XX
     )
 
 
-def _filter_and_size_gemini_slate(txt, ledger_meta):
+def _extract_intel_confidence_index(intel_text):
+    """
+    Indexes deterministic `[CONFIDENCE METER: XX% ...]` lines from the scraped Intel Doc so
+    `_filter_and_size_gemini_slate` can anchor Gemini's final confidence % to Python's quant score
+    (preventing LLM optimism inflation).
+    """
+    entries = []
+    stop_words = {
+        "the", "and", "for", "with", "over", "under", "total", "points", "rebounds",
+        "assists", "yards", "shots", "goals", "est", "window", "quant", "marquee",
+        "best", "bet", "prop", "steam", "line", "sharp", "play", "top", "pass",
+        "base", "tier", "high", "edge", "open", "now", "from", "fav", "dog",
+    }
+    for ln in (intel_text or "").splitlines():
+        if "[CONFIDENCE METER:" not in ln:
+            continue
+        m_cm = re.search(r"\[CONFIDENCE METER:\s*(\d{2,3})%", ln)
+        if not m_cm:
+            continue
+        score_i = min(99, int(m_cm.group(1)))
+        m_sp = re.search(
+            r"\[(CFB|NCAAF|NFL|NBA|NCAAM|NCAAB|CBB|NHL|MLB|EPL|UCL|LALIGA|LA LIGA)\b",
+            ln,
+            flags=re.I,
+        )
+        sp = (m_sp.group(1).upper() if m_sp else "")
+        if sp in ("CBB", "NCAAB"):
+            sp = "NCAAM"
+        elif sp == "NCAAF":
+            sp = "CFB"
+        elif sp == "LA LIGA":
+            sp = "LALIGA"
+        prefix = ln.split("[CONFIDENCE METER:")[0]
+        toks = {
+            w.lower()
+            for w in re.findall(r"[A-Za-z]{3,}", prefix)
+            if w.lower() not in stop_words
+        }
+        has_pinnacle = bool(re.search(r"Pinnacle|Multi-Book Sharp Consensus", ln, flags=re.I))
+        if toks:
+            entries.append({"sport": sp, "score": score_i, "tokens": toks, "has_pinnacle": has_pinnacle})
+    return entries
+
+
+def _match_intel_confidence(sport, clean_hl, sublines, intel_entries):
+    """Matches a Gemini curated play block back to its scraped deterministic Confidence Meter entry."""
+    if not intel_entries:
+        return None
+    blob = clean_hl + " " + " ".join(sublines[:1])
+    play_toks = {w.lower() for w in re.findall(r"[A-Za-z]{3,}", blob)}
+    best = None
+    best_overlap = 0
+    for ent in intel_entries:
+        if sport and ent["sport"] and sport != ent["sport"]:
+            continue
+        ov = len(play_toks & ent["tokens"])
+        if ov > best_overlap:
+            best_overlap = ov
+            best = ent
+    if best and best_overlap >= 2:
+        return best
+    return None
+
+
+def _is_player_prop_pick(pick_seg, clean_hl):
+    txt = f"{pick_seg} {clean_hl}"
+    return bool(
+        re.search(
+            r"\b(?:rebounds?|assists?|points?\s+(?:over|under)|(?:over|under)\s+\d+(?:\.\d+)?\s+(?:pts|points?|rebs?|rebounds?|asts?|assists?|pra|pr|pa|ra|3pm|threes?|sog|shots?|saves?|goals?|pass(?:ing)?\s+yds?|rush(?:ing)?\s+yds?|rec(?:eiving)?\s+yds?|yards?|tds?|touchdowns?|blocks?|steals?|strikeouts?|hits?)|total\s+(?:rebounds?|assists?|passing|rushing|receiving|shots|saves))\b",
+            txt,
+            flags=re.I,
+        )
+    )
+
+
+def _filter_and_size_gemini_slate(txt, ledger_meta, intel_text=""):
     """
     Post-processes Gemini's curated slate with our exact Tier 1/2 (>=78%) & Half-Kelly engine so that:
+    - Each play's confidence % is anchored within [-5%, +3%] of Python's deterministic Section 3
+      [CONFIDENCE METER: XX%] score (preventing LLM score inflation).
+    - Unmodeled single-book Player Props (without Pinnacle/Multi-Book Sharp Consensus) are capped <= 75%.
     - Any explicit PASS, sub-78% (Tier 3/4), or low-edge play whose Half-Kelly stake rounds below $2.00 is dropped
       before reaching Telegram or Curator Feed.
     - Surviving plays have exact $0.50-rounded Half-Kelly $XX.XX (X.XU) wagers and clean 1..N numbering.
@@ -431,6 +510,7 @@ def _filter_and_size_gemini_slate(txt, ledger_meta):
     if settled_br <= 0 or not txt or not re.search(r"^\s*1\.\s+", txt, flags=re.M):
         return txt
 
+    intel_entries = _extract_intel_confidence_index(intel_text)
     peak_br = float((ledger_meta or {}).get("peak") or max(100.0, settled_br))
     is_dd = bool((ledger_meta or {}).get("is_drawdown")) or (settled_br < 75.0) or (peak_br > 0 and ((peak_br - settled_br) / peak_br) > 0.20)
     unit_val = max(0.01, settled_br * 0.05)
@@ -505,6 +585,26 @@ def _filter_and_size_gemini_slate(txt, ledger_meta):
         if conf_pct is not None:
             conf_pct = min(99, conf_pct)
 
+        # Anchor Gemini's confidence % to Python's deterministic Section 3 Confidence Meter (max -5% / +3% drift)
+        anchored_changed = False
+        intel_hit = _match_intel_confidence(sport, clean_hl, blk["sublines"], intel_entries)
+        if intel_hit and conf_pct is not None:
+            lo_cap = max(20, intel_hit["score"] - 5)
+            hi_cap = min(99, intel_hit["score"] + 3)
+            clamped_c = max(lo_cap, min(hi_cap, conf_pct))
+            if clamped_c != conf_pct:
+                conf_pct = clamped_c
+                anchored_changed = True
+
+        # Quarantine unmodeled single-book Player Props (<= 75%) unless backed by Pinnacle / Multi-Book Consensus
+        if _is_player_prop_pick(pick_seg, clean_hl):
+            has_sharp_consensus = bool(intel_hit and intel_hit.get("has_pinnacle")) or bool(
+                re.search(r"Pinnacle|Multi-Book Sharp Consensus", " ".join(blk["sublines"]), flags=re.I)
+            )
+            if not has_sharp_consensus and (conf_pct is None or conf_pct > 75):
+                conf_pct = 75
+                anchored_changed = True
+
         # Strict Tier 1 & Tier 2 gate (>= 78% confidence ONLY)
         if conf_pct is not None and conf_pct < 78:
             dropped_cnt += 1
@@ -526,11 +626,15 @@ def _filter_and_size_gemini_slate(txt, ledger_meta):
             hl,
             count=1,
         )
-        # Clamp any >99% confidence percentages in headline & confidence math sublines before Telegram dispatch
+        # Sync anchored / clamped confidence % into headline & confidence math sublines before Telegram dispatch
+        if conf_pct is not None and (anchored_changed or re.search(r"(?<!\+)\b1\d{2}%", new_hl)):
+            new_hl = re.sub(r"([—-]\s*\[?)\d{2,3}%", rf"\g<1>{conf_pct}%", new_hl)
         new_hl = re.sub(r"(?<!\+)\b1\d{2}%", "99%", new_hl)
         clean_sublines = []
         for sl in blk["sublines"]:
             if "confidence" in sl.lower():
+                if conf_pct is not None and anchored_changed:
+                    sl = re.sub(r"=\s*\d{2,3}\s*%", f"= {conf_pct}%", sl)
                 sl = re.sub(r"(?<!\+)\b1\d{2}\s*%", "99%", sl)
             clean_sublines.append(sl)
         kept_blocks.append({"headline": new_hl, "sublines": clean_sublines})

@@ -275,7 +275,7 @@ def _read_shadow_stats(sh):
     try:
         default_out["pillar_scorecard"] = quant_signals.compute_pillar_scorecard_from_rows(rows[1:])
     except Exception:
-        default_out["pillar_scorecard"] = {"total_graded": 0, "min_total_graded": 25, "min_pillar_n": 12, "is_active": False, "note": "", "pillars": []}
+        default_out["pillar_scorecard"] = {"total_graded": 0, "min_total_graded": 25, "min_pillar_n": 8, "is_active": False, "note": "", "pillars": []}
     return default_out
 
 
@@ -4514,7 +4514,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           sc = {
             total_graded: totalG,
             min_total_graded: 25,
-            min_pillar_n: 12,
+            min_pillar_n: 8,
             is_active: totalG >= 25,
             note: totalG >= 25 ? `Self-Calibration Active (${totalG} shadow plays)` : `Calibration warming up (${totalG}/25 graded shadow plays)`,
             pillars: pillarsArr,
@@ -4549,6 +4549,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               const wt = Number(p.weight || 1.0);
               const wtBg = wt > 1.04 ? "rgba(16,185,129,0.16)" : (wt < 0.96 ? "rgba(244,63,94,0.16)" : "rgba(148,163,184,0.14)");
               const wtCol = wt > 1.04 ? "#34d399" : (wt < 0.96 ? "#fda4af" : "#cbd5e1");
+              const clvTag = (p.avg_clv !== null && p.avg_clv !== undefined && Number(p.clv_n || 0) > 0)
+                ? ` • CLV ${Number(p.avg_clv) >= 0 ? "+" : ""}${Number(p.avg_clv).toFixed(1)}%`
+                : "";
               return `
                 <div class="breakdown-row">
                   <div class="breakdown-top">
@@ -4559,8 +4562,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                     <span class="breakdown-pl" style="color:${col};">${isPos ? "+" : ""}${u.toFixed(2)}U <span style="font-size:0.74rem;font-weight:700;opacity:0.9;">(${Number(p.flat_roi || 0) >= 0 ? "+" : ""}${Number(p.flat_roi || 0).toFixed(1)}% ROI)</span></span>
                   </div>
                   <div class="breakdown-sub">
-                    <span>${p.wins}W-${p.losses}L (${Number(p.win_pct || 0).toFixed(1)}%)</span>
-                    <span>${p.active_calibrated ? "Auto-Weighted" : `${p.wins + p.losses}/${sc.min_pillar_n || 12} min sample`}</span>
+                    <span>${p.wins}W-${p.losses}L (${Number(p.win_pct || 0).toFixed(1)}%)${clvTag}</span>
+                    <span>${p.active_calibrated ? "Auto-Weighted" : `${p.wins + p.losses}/${sc.min_pillar_n || 8} min sample`}</span>
                   </div>
                   <div class="breakdown-bar-bg">
                     <div class="breakdown-bar-fill" style="width:${barW}%;background:${barCol};"></div>

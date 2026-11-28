@@ -43,6 +43,7 @@ SHADOW_HEADERS = [
     "Flat 1U P/L",
     "Score Note",
     "Graded At",
+    "CLV %",
 ]
 
 ESPN_LEAGUES = {
@@ -302,6 +303,20 @@ def fetch_final_scores(target_dates, pending_bets=None):
                     if not is_relevant:
                         continue
 
+                closing_odds = {}
+                odds_arr = comps[0].get("odds") or []
+                if odds_arr and isinstance(odds_arr[0], dict):
+                    od0 = odds_arr[0]
+                    ml_obj = od0.get("moneyline") or {}
+                    sp_obj = od0.get("pointSpread") or {}
+                    for sd in ("home", "away"):
+                        c_ml = ((ml_obj.get(sd) or {}).get("close") or {}).get("odds")
+                        c_sp = ((sp_obj.get(sd) or {}).get("close") or {}).get("line")
+                        if c_ml is not None:
+                            closing_odds[f"{sd}_ml"] = str(c_ml).strip()
+                        if c_sp is not None:
+                            closing_odds[f"{sd}_sp"] = str(c_sp).strip()
+
                 game_record = {
                     "league": league_name,
                     "date": d,
@@ -314,7 +329,8 @@ def fetch_final_scores(target_dates, pending_bets=None):
                     "home_score": home_score,
                     "total_points": home_score + away_score,
                     "completed": is_completed,
-                    "status": status_type.get("description", state)
+                    "status": status_type.get("description", state),
+                    "closing_odds": closing_odds,
                 }
 
                 # Attach player box-score stats ONLY for completed NBA/NHL/NCAAM/NFL/CFB games with a matching prop bet
@@ -481,6 +497,8 @@ def _grade_straight_bet_deterministic(bet, final_games):
             "result": res,
             "edge_tag": tag,
             "verification_note": f"{score_str} ({my_team} ML).",
+            "matched_game": matched_game,
+            "picked_side": picked_side,
         }
 
     # 3. Point Spread (e.g. -5.5, +3.5, -6, PK)
@@ -501,6 +519,8 @@ def _grade_straight_bet_deterministic(bet, final_games):
             "result": res,
             "edge_tag": tag,
             "verification_note": f"{score_str} ({my_team} {spread:+g}: {adj:g} vs {opp_sc}).",
+            "matched_game": matched_game,
+            "picked_side": picked_side,
         }
 
     return None
@@ -1359,7 +1379,61 @@ def _get_or_create_shadow_sheet(workbook):
     existing = ws.get_all_values()
     if not existing:
         ws.append_row(SHADOW_HEADERS, value_input_option="USER_ENTERED")
+    elif len(existing[0]) < len(SHADOW_HEADERS):
+        try:
+            if ws.col_count < len(SHADOW_HEADERS):
+                ws.resize(cols=len(SHADOW_HEADERS))
+            ws.update_cell(1, len(SHADOW_HEADERS), SHADOW_HEADERS[-1])
+        except Exception:
+            pass
     return ws
+
+
+def _american_to_implied_pct(odds_val):
+    try:
+        o = int(str(odds_val or "").replace("+", "").strip())
+    except Exception:
+        return None
+    if o == 0:
+        return None
+    if o < 0:
+        return (abs(o) / (abs(o) + 100.0)) * 100.0
+    return (100.0 / (o + 100.0)) * 100.0
+
+
+def _calc_shadow_clv_pct(play, matched_game, picked_side):
+    """
+    Computes Closing Line Value (CLV %) for a shadow-graded ML or Spread play against ESPN's
+    closing line on the completed game record. Returns formatted string like '+3.2%' or ''.
+    """
+    if not matched_game or picked_side not in ("home", "away"):
+        return ""
+    closing = matched_game.get("closing_odds") or {}
+    sel = str(play.get("selection") or "")
+    mkt = str(play.get("market") or "").lower()
+
+    if mkt == "moneyline" or re.search(r"\b(?:ml|moneyline)\b", sel, flags=re.I):
+        c_ml = closing.get(f"{picked_side}_ml")
+        imp_cur = _american_to_implied_pct(play.get("odds"))
+        imp_cls = _american_to_implied_pct(c_ml)
+        if imp_cur is not None and imp_cls is not None:
+            clv = round(imp_cls - imp_cur, 1)
+            return f"{clv:+.1f}%"
+        return ""
+
+    if mkt == "spread":
+        m_sp = re.search(r"([+-]\d+(?:\.\d+)?)", sel)
+        c_sp_raw = closing.get(f"{picked_side}_sp")
+        if m_sp and c_sp_raw is not None:
+            try:
+                cur_sp = float(m_sp.group(1))
+                cls_sp = float(str(c_sp_raw).replace("+", "").strip())
+                # Better line than close = cur_sp > cls_sp (e.g. got -2.5, closed -4.5 => +2.0 pts => ~+5.0% implied prob edge)
+                clv = round((cur_sp - cls_sp) * 2.5, 1)
+                return f"{clv:+.1f}%"
+            except Exception:
+                return ""
+    return ""
 
 
 def _was_curated_play_placed(play, tracker_entries):
@@ -1490,6 +1564,7 @@ def run_shadow_grading(workbook, tracker_all_values=None, existing_final_games=N
             continue
         execution = "Placed" if _was_curated_play_placed(p, tracker_entries) else "Skipped"
         flat_pl = _calc_flat_unit_pl(res, p["odds"])
+        clv_str = _calc_shadow_clv_pct(p, graded.get("matched_game"), graded.get("picked_side"))
 
         if execution == "Placed":
             placed_cnt += 1
@@ -1515,6 +1590,7 @@ def run_shadow_grading(workbook, tracker_all_values=None, existing_final_games=N
             flat_pl,
             graded.get("verification_note", ""),
             graded_at_str,
+            clv_str,
         ])
 
     if new_rows:
