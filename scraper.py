@@ -1027,16 +1027,16 @@ def _compute_matchup_confidence(
         else:
             continue
 
-        # Pillar 1: Market & Odds Sweet-Spot (ML prioritized over -4.0..-6.5 spreads)
+        # Pillar 1: Market & Odds Sweet-Spot (equal footing for ML & sharp spreads; stop inflating -155 chalk over spreads/short dogs)
         if mkt_tier == "mod_ml":
-            pts = _w(14, "mod_ml")
+            pts = _w(8, "mod_ml")
             score += pts
             pillars += 1
             reasons.append(f"ModFav ML Sweet-Spot (+{pts})")
         elif mkt_tier == "even_ml":
-            score += 8
+            score += 7
             pillars += 1
-            reasons.append("Even/LightFav ML (+8)")
+            reasons.append("Even/LightFav ML (+7)")
         elif mkt_tier == "small_sp":
             if label == "NHL" and s_sp is not None and s_sp <= -1.5:
                 if s_sp_odds is not None and s_sp_odds < 100:
@@ -1046,28 +1046,32 @@ def _compute_matchup_confidence(
                     score += 2
                     reasons.append("NHL -1.5 Plus-Money Puckline (+2)")
             else:
-                score += 6
+                score += 8
                 pillars += 1
-                reasons.append("Small Fav Spread <=3.5 (+6)")
-        elif mkt_tier == "short_dog_sp":
+                reasons.append("Small Fav Spread <=3.5 (+8)")
+        elif mkt_tier == "mid_sp":
             score += 4
-            reasons.append("Short Dog Spread (+4)")
+            reasons.append("Mid Fav Spread (+4)")
+        elif mkt_tier == "short_dog_sp":
+            score += 7
+            pillars += 1
+            reasons.append("Short Dog Spread (+7)")
         elif mkt_tier == "blocked":
             score -= 25
             reasons.append("Outside Odds/Spread Cap (-25)")
 
-        # Pillar 2A: ESPN BPI/FPI Model & Market +EV% Edge (NBA/NFL/CFB)
+        # Pillar 2A: ESPN BPI/FPI Model & Market +EV% Edge (NBA/NFL/CFB — reduced base until positive shadow ROI proven)
         if s_bpi is not None and s_mkt is not None and s_ml is not None and label in ("NBA", "NFL", "CFB"):
             dec_o = american_to_decimal(s_ml)
             ev_pct = ((s_bpi / 100.0) * dec_o - 1.0) * 100.0
             if ev_pct >= 5.0 and (s_bpi - s_mkt) >= 3.5:
-                pts = _w(15, "bpi_ev")
+                pts = _w(8, "bpi_ev")
                 score += pts
                 pillars += 1
                 indep_edges += 1
                 reasons.append(f"BPI/FPI +{ev_pct:.1f}% EV (+{pts})")
             elif ev_pct >= 2.5 and (s_bpi - s_mkt) >= 2.0:
-                pts = _w(9, "bpi_ev")
+                pts = _w(5, "bpi_ev")
                 score += pts
                 pillars += 1
                 indep_edges += 1
@@ -1096,7 +1100,7 @@ def _compute_matchup_confidence(
                 score -= 10
                 reasons.append("Torvik Disagrees (-10)")
 
-        # Pillar 3: Last-5-Games Form & Scoring Margin (historically highest-ROI independent pillar)
+        # Pillar 3: Last-5-Games Form & Scoring Margin (proven #2 shadow ROI pillar)
         if f"FORM EDGE: {s_abbr}" in tags_joined:
             pts = _w(12, "l5_form")
             score += pts
@@ -1107,7 +1111,7 @@ def _compute_matchup_confidence(
             sw, sl, sm = l5_parsed[s_abbr]
             ow, ol, om = l5_parsed[o_abbr]
             if sw > ow and sm > om:
-                pts = _w(6, "l5_form")
+                pts = _w(7, "l5_form")
                 score += pts
                 pillars += 1
                 indep_edges += 1
@@ -1132,7 +1136,7 @@ def _compute_matchup_confidence(
             score -= 6
             reasons.append("Regression Risk Neg NetDiff (-6)")
 
-        # Pillar 4: Sharp Line Movement & Timing (hard auto-kill on Late Chased Steam)
+        # Pillar 4: Sharp Line Movement & Timing (#1 proven shadow ROI pillar; hard auto-kill on Late Chased Steam)
         if "ALREADY STEAMED" in tags_joined and f"toward {s_abbr}" in tags_joined:
             score -= 30
             is_chased_steam = True
@@ -1140,7 +1144,7 @@ def _compute_matchup_confidence(
         elif ("SPREAD STEAM: Moved" in tags_joined and f"toward {s_abbr}" in tags_joined) or (
             f"ML STEAM: Sharp action steamed {s_abbr}" in tags_joined
         ):
-            pts = _w(10, "sharp_steam")
+            pts = _w(15, "sharp_steam")
             score += pts
             pillars += 1
             indep_edges += 1
@@ -1247,15 +1251,15 @@ def _compute_matchup_confidence(
                 indep_edges += 1
             reasons.append(f"Opp Key Injury Edge (+{inj_bst})")
 
+        # Modest supporting record ties only (already largely priced into Vegas odds)
         sw_rec, sl_rec = _parse_rec_wins_losses(s_rec)
         ow_rec, ol_rec = _parse_rec_wins_losses(o_rec)
         if is_home and sw_rec > sl_rec:
-            score += 4
-            reasons.append("Home Winning Rec (+4)")
-        # Record superiority is a modest supporting bonus (no separate pillar increment to prevent favorite double-counting)
+            score += 2
+            reasons.append("Home Winning Rec (+2)")
         if (sw_rec - sl_rec) - (ow_rec - ol_rec) >= 4:
-            score += 3
-            reasons.append("Record Superiority (+3)")
+            score += 1
+            reasons.append("Record Superiority (+1)")
 
         # Plus-Money Underdog Penalty (unless 2+ independent signals align)
         if mkt_tier == "plus_dog" and indep_edges < 2:
@@ -1269,6 +1273,11 @@ def _compute_matchup_confidence(
         elif pillars >= 2 and indep_edges >= 1:
             score += 4
             reasons.append("2-Pillar Confluence (+4)")
+
+        # Sport-Specific Variance Haircut (NHL single-game goalie/OT variance requires deeper edge confluence)
+        if label == "NHL":
+            score -= 5
+            reasons.append("NHL High-Variance Haircut (-5)")
 
         # Guardrails: no high tier without an independent edge, and chased steam is strictly PASS
         if indep_edges == 0 and score > 75:
@@ -1999,6 +2008,10 @@ def fetch_espn_quant_matchups_and_props(return_marquee_meta=False):
                             elif dir_side == "Under":
                                 p_score = min(96, p_score + 6)
                                 p_reasons.append("Severe Weather Wind/Precip (+6)")
+                        # Quarantine unmodeled single-book retail prop steam below the 78% Tier 1/2 gate
+                        if p_score > 75:
+                            p_score = 75
+                            p_reasons.append("Single-Book Prop Cap (<=75%)")
                         ps_val, ps_bar, ps_tier = _format_confidence_meter(p_score)
                         quant_props.append(
                             f"- [{label} PROP STEAM] {slot_tag} ({time_est_str}) {p_name} ({a_abbr} @ {h_abbr}) {prop_name} {dir_side} {cur_line} ({cur_odds:+d}) "

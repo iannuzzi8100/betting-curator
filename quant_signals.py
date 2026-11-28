@@ -592,13 +592,30 @@ PILLAR_PATTERNS = {
 }
 
 
-def compute_pillar_weights_from_rows(shadow_rows, min_total_graded=25, min_pillar_n=12):
+def _parse_shadow_clv(row):
+    """Parses optional column 13 (`CLV %`, e.g. '+3.2%', '-1.8') from a Shadow Grading Log row."""
+    if not row or len(row) < 13:
+        return None
+    raw = str(row[12] or "").replace("%", "").replace("+", "").strip()
+    if not raw:
+        return None
+    try:
+        val = float(raw)
+        if -50.0 <= val <= 50.0:
+            return val
+    except Exception:
+        pass
+    return None
+
+
+def compute_pillar_weights_from_rows(shadow_rows, min_total_graded=25, min_pillar_n=8):
     """
-    Computes bounded Bayesian-shrunk weight multipliers [0.65, 1.25] for each Confidence Meter pillar
-    from historical `Shadow Grading Log` rows (`[Date, Sport, Market, Selection, Odds, Conf%, Pillars, Execution, Result, FlatPL, ...]`).
+    Computes bounded Bayesian-shrunk weight multipliers [0.55, 1.35] for each Confidence Meter pillar
+    from historical `Shadow Grading Log` rows (`[Date, Sport, Market, Selection, Odds, Conf%, Pillars, Execution, Result, FlatPL, ScoreNote, GradedAt, CLV%]`).
+    Blends empirical Win Rate with Closing Line Value (CLV%) when >= 4 CLV samples exist.
     Returns (weights: dict[pillar_key -> float], summary_note: str).
     """
-    stats = {k: {"w": 0, "l": 0} for k in PILLAR_PATTERNS}
+    stats = {k: {"w": 0, "l": 0, "clv_sum": 0.0, "clv_n": 0} for k in PILLAR_PATTERNS}
     total_graded = 0
 
     for r in (shadow_rows or []):
@@ -609,12 +626,16 @@ def compute_pillar_weights_from_rows(shadow_rows, min_total_graded=25, min_pilla
             continue
         total_graded += 1
         pillars_txt = str(r[6] or "")
+        clv_val = _parse_shadow_clv(r)
         for p_key, pat in PILLAR_PATTERNS.items():
             if re.search(pat, pillars_txt, flags=re.I):
                 if res_l == "won":
                     stats[p_key]["w"] += 1
                 else:
                     stats[p_key]["l"] += 1
+                if clv_val is not None:
+                    stats[p_key]["clv_sum"] += clv_val
+                    stats[p_key]["clv_n"] += 1
 
     weights = {k: 1.0 for k in PILLAR_PATTERNS}
     if total_graded < min_total_graded:
@@ -629,13 +650,18 @@ def compute_pillar_weights_from_rows(shadow_rows, min_total_graded=25, min_pilla
             continue
         # Bayesian shrunk win rate toward 55% baseline
         shrunk_wr = (st["w"] + prior_n * prior_wr) / (n + prior_n)
-        # Map +/- 10% win-rate deviation around 55% into [0.65, 1.25]
-        mult = 1.0 + (shrunk_wr - prior_wr) * 2.5
-        mult = round(max(0.65, min(1.25, mult)), 2)
+        clv_adj = 0.0
+        if st["clv_n"] >= 4:
+            avg_clv = st["clv_sum"] / st["clv_n"]
+            clv_adj = max(-0.15, min(0.15, avg_clv * 0.025))
+        # Map win-rate deviation + CLV bonus into [0.55, 1.35]
+        mult = 1.0 + (shrunk_wr - prior_wr) * 2.5 + clv_adj
+        mult = round(max(0.55, min(1.35, mult)), 2)
         weights[p_key] = mult
         if abs(mult - 1.0) >= 0.05:
             raw_wr = round((st["w"] / n) * 100.0, 1)
-            adjusted_notes.append(f"{p_key}:{mult:.2f}x ({st['w']}W-{st['l']}L {raw_wr}%)")
+            clv_sfx = f", CLV {st['clv_sum'] / st['clv_n']:+.1f}%" if st["clv_n"] >= 4 else ""
+            adjusted_notes.append(f"{p_key}:{mult:.2f}x ({st['w']}W-{st['l']}L {raw_wr}%{clv_sfx})")
 
     if adjusted_notes:
         return weights, f"Self-Calibrated ({total_graded} shadow plays): " + ", ".join(adjusted_notes)
@@ -691,15 +717,15 @@ PILLAR_LABELS = {
 }
 
 
-def compute_pillar_scorecard_from_rows(shadow_rows, min_total_graded=25, min_pillar_n=12):
+def compute_pillar_scorecard_from_rows(shadow_rows, min_total_graded=25, min_pillar_n=8):
     """
-    Returns full per-pillar performance breakdown + calibration progress for the web app Analytics
+    Returns full per-pillar performance breakdown + CLV + calibration progress for the web app Analytics
     page and Weekly Digest. Single source of truth aligned with `compute_pillar_weights_from_rows`.
     """
     weights, cal_note = compute_pillar_weights_from_rows(
         shadow_rows, min_total_graded=min_total_graded, min_pillar_n=min_pillar_n
     )
-    stats = {k: {"wins": 0, "losses": 0, "pushes": 0, "flat_units": 0.0} for k in PILLAR_PATTERNS}
+    stats = {k: {"wins": 0, "losses": 0, "pushes": 0, "flat_units": 0.0, "clv_sum": 0.0, "clv_n": 0} for k in PILLAR_PATTERNS}
     total_graded = 0
 
     for r in (shadow_rows or []):
@@ -714,6 +740,7 @@ def compute_pillar_scorecard_from_rows(shadow_rows, min_total_graded=25, min_pil
             flat_pl = float(str(r[9]).replace("+", "").replace("U", "").strip()) if len(r) > 9 and r[9] != "" else 0.0
         except Exception:
             flat_pl = 0.0
+        clv_val = _parse_shadow_clv(r)
         pillars_txt = str(r[6] or "")
         for p_key, pat in PILLAR_PATTERNS.items():
             if re.search(pat, pillars_txt, flags=re.I):
@@ -724,12 +751,16 @@ def compute_pillar_scorecard_from_rows(shadow_rows, min_total_graded=25, min_pil
                 else:
                     stats[p_key]["pushes"] += 1
                 stats[p_key]["flat_units"] = round(stats[p_key]["flat_units"] + flat_pl, 2)
+                if clv_val is not None:
+                    stats[p_key]["clv_sum"] += clv_val
+                    stats[p_key]["clv_n"] += 1
 
     pillars_out = []
     for p_key, st in stats.items():
         dec = st["wins"] + st["losses"]
         win_pct = round((st["wins"] / dec) * 100.0, 1) if dec > 0 else 0.0
         flat_roi = round((st["flat_units"] / dec) * 100.0, 1) if dec > 0 else 0.0
+        avg_clv = round(st["clv_sum"] / st["clv_n"], 1) if st["clv_n"] > 0 else None
         w_mult = weights.get(p_key, 1.0)
         pillars_out.append({
             "key": p_key,
@@ -741,6 +772,8 @@ def compute_pillar_scorecard_from_rows(shadow_rows, min_total_graded=25, min_pil
             "win_pct": win_pct,
             "flat_units": st["flat_units"],
             "flat_roi": flat_roi,
+            "avg_clv": avg_clv,
+            "clv_n": st["clv_n"],
             "weight": w_mult,
             "active_calibrated": total_graded >= min_total_graded and dec >= min_pillar_n,
         })

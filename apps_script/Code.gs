@@ -382,7 +382,7 @@ function readShadowStats_(ss) {
       Object.assign({ label: "Tier 3 (68-77%)" }, emptyBucket()),
     ],
     recent: [],
-    pillar_scorecard: { total_graded: 0, min_total_graded: 25, min_pillar_n: 12, is_active: false, note: "", pillars: [] },
+    pillar_scorecard: { total_graded: 0, min_total_graded: 25, min_pillar_n: 8, is_active: false, note: "", pillars: [] },
   };
   let ws;
   try { ws = ss.getSheetByName("Shadow Grading Log"); } catch (_e) { return out; }
@@ -416,7 +416,7 @@ function readShadowStats_(ss) {
     ["moneypuck_xgf", "MoneyPuck 5v5 xGF%", /MoneyPuck xGF%/i],
   ];
   const pStats = {};
-  pillarDefs.forEach(([k]) => { pStats[k] = { wins: 0, losses: 0, pushes: 0, flat_units: 0.0 }; });
+  pillarDefs.forEach(([k]) => { pStats[k] = { wins: 0, losses: 0, pushes: 0, flat_units: 0.0, clv_sum: 0.0, clv_n: 0 }; });
   let totalGradedWL = 0;
   const parsed = [];
 
@@ -438,6 +438,9 @@ function readShadowStats_(ss) {
     const pillarsTxt = String(r[6] || "").trim();
     const execution = String(r[7] || "Skipped").trim();
     const flatPl = parseNum_(r[9], 0.0);
+    const clvRaw = r.length >= 13 ? String(r[12] || "").replace(/[+%]/g, "").trim() : "";
+    const clvParsed = clvRaw !== "" ? Number(clvRaw) : NaN;
+    const clvVal = (!isNaN(clvParsed) && clvParsed >= -50 && clvParsed <= 50) ? clvParsed : null;
 
     acc(out, resL, flatPl);
     if (execution.toLowerCase() === "placed") acc(out.placed, resL, flatPl);
@@ -458,6 +461,10 @@ function readShadowStats_(ss) {
         else if (resL === "lost") pStats[k].losses++;
         else pStats[k].pushes++;
         pStats[k].flat_units = round2_(pStats[k].flat_units + flatPl);
+        if (clvVal !== null) {
+          pStats[k].clv_sum += clvVal;
+          pStats[k].clv_n++;
+        }
       }
     });
 
@@ -465,6 +472,7 @@ function readShadowStats_(ss) {
       date: dt, sport: sp, market: mkt, selection: sel, odds: odds, confidence_pct: confPct,
       pillars: pillarsTxt, execution: execution.toLowerCase() === "placed" ? "Placed" : "Skipped",
       result: res, flat_pl: round2_(flatPl), score_note: String(r[10] || "").trim(), graded_at: String(r[11] || "").trim(),
+      clv_pct: clvVal,
     });
   }
 
@@ -477,16 +485,18 @@ function readShadowStats_(ss) {
   parsed.sort((a, b) => (b.date || "").localeCompare(a.date || ""));
   out.recent = parsed.slice(0, 30);
 
-  const minTotal = 25, minN = 12, priorN = 10.0, priorWr = 0.55;
+  const minTotal = 25, minN = 8, priorN = 10.0, priorWr = 0.55;
   const isActive = totalGradedWL >= minTotal;
   const pillarsOut = pillarDefs.map(([k, lbl]) => {
     const st = pStats[k];
     const dec = st.wins + st.losses;
     let wt = 1.0;
     const calOn = isActive && dec >= minN;
+    const avgClv = st.clv_n > 0 ? round1_(st.clv_sum / st.clv_n) : null;
     if (calOn) {
       const shrunk = (st.wins + priorN * priorWr) / (dec + priorN);
-      wt = round2_(Math.max(0.65, Math.min(1.25, 1.0 + (shrunk - priorWr) * 2.5)));
+      const clvAdj = st.clv_n >= 4 ? Math.max(-0.15, Math.min(0.15, (st.clv_sum / st.clv_n) * 0.025)) : 0.0;
+      wt = round2_(Math.max(0.55, Math.min(1.35, 1.0 + (shrunk - priorWr) * 2.5 + clvAdj)));
     }
     return {
       key: k, label: lbl, wins: st.wins, losses: st.losses, pushes: st.pushes,
@@ -494,6 +504,8 @@ function readShadowStats_(ss) {
       win_pct: dec > 0 ? round1_((st.wins / dec) * 100.0) : 0.0,
       flat_units: st.flat_units,
       flat_roi: dec > 0 ? round1_((st.flat_units / dec) * 100.0) : 0.0,
+      avg_clv: avgClv,
+      clv_n: st.clv_n,
       weight: wt,
       active_calibrated: calOn,
     };
