@@ -5114,6 +5114,22 @@
               </div>`;
           } else {
             const statusPills = [];
+            if (dParts.sport === "NBA" || dParts.sport === "NHL") {
+              const tmHold = String(dParts.startTime || p.title || "").match(/(\d{1,2}):(\d{2})\s*(AM|PM)/i);
+              if (tmHold) {
+                let sHr = parseInt(tmHold[1], 10);
+                const sMin = parseInt(tmHold[2], 10);
+                const sAmPm = tmHold[3].toUpperCase();
+                if (sAmPm === "PM" && sHr !== 12) sHr += 12;
+                if (sAmPm === "AM" && sHr === 12) sHr = 0;
+                const startEstHr = sHr + (sMin / 60);
+                const nowD = new Date();
+                const nowEstHr = ((nowD.getUTCHours() - 5 + 24) % 24) + (nowD.getUTCMinutes() / 60);
+                if (startEstHr >= 18.0 && nowEstHr >= 5.0 && nowEstHr < 16.5) {
+                  statusPills.push(`<span class="pill pill-amber">Hold for 5:00 PM Lineup/Goalie Check</span>`);
+                }
+              }
+            }
             if (p.__lineDrift && p.__lineDrift.text) {
               statusPills.push(`<span class="pill ${esc(p.__lineDrift.cls || "pill-blue")}">${esc(p.__lineDrift.text)}</span>`);
             }

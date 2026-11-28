@@ -1038,9 +1038,17 @@ def _compute_matchup_confidence(
             pillars += 1
             reasons.append("Even/LightFav ML (+8)")
         elif mkt_tier == "small_sp":
-            score += 6
-            pillars += 1
-            reasons.append("Small Fav Spread <=3.5 (+6)")
+            if label == "NHL" and s_sp is not None and s_sp <= -1.5:
+                if s_sp_odds is not None and s_sp_odds < 100:
+                    score -= 6
+                    reasons.append("NHL -1.5 Minus-Money Juice Penalty (-6)")
+                else:
+                    score += 2
+                    reasons.append("NHL -1.5 Plus-Money Puckline (+2)")
+            else:
+                score += 6
+                pillars += 1
+                reasons.append("Small Fav Spread <=3.5 (+6)")
         elif mkt_tier == "short_dog_sp":
             score += 4
             reasons.append("Short Dog Spread (+4)")

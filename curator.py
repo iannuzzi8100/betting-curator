@@ -502,6 +502,9 @@ def _filter_and_size_gemini_slate(txt, ledger_meta):
                     conf_pct = int(pm.group(1))
                     break
 
+        if conf_pct is not None:
+            conf_pct = min(99, conf_pct)
+
         # Strict Tier 1 & Tier 2 gate (>= 78% confidence ONLY)
         if conf_pct is not None and conf_pct < 78:
             dropped_cnt += 1
@@ -523,7 +526,14 @@ def _filter_and_size_gemini_slate(txt, ledger_meta):
             hl,
             count=1,
         )
-        kept_blocks.append({"headline": new_hl, "sublines": blk["sublines"]})
+        # Clamp any >99% confidence percentages in headline & confidence math sublines before Telegram dispatch
+        new_hl = re.sub(r"(?<!\+)\b1\d{2}%", "99%", new_hl)
+        clean_sublines = []
+        for sl in blk["sublines"]:
+            if "confidence" in sl.lower():
+                sl = re.sub(r"(?<!\+)\b1\d{2}\s*%", "99%", sl)
+            clean_sublines.append(sl)
+        kept_blocks.append({"headline": new_hl, "sublines": clean_sublines})
 
     if dropped_cnt:
         print(
