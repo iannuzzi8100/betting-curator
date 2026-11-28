@@ -1,0 +1,133 @@
+import datetime
+import json
+import os
+import gspread
+from google.oauth2.service_account import Credentials
+
+
+def _get_tracker_ws():
+    gcp_sa = os.environ.get("GCP_SA_KEY") or os.environ.get("GCP_SERVICE_ACCOUNT_JSON") or ""
+    sheet_id = (
+        os.environ.get("SHEET_ID")
+        or os.environ.get("MASTER_SHEET_ID")
+        or os.environ.get("SPREADSHEET_ID")
+        or os.environ.get("TRACKER_SHEET_ID")
+        or os.environ.get("GOOGLE_SHEET_ID")
+        or "1TClaBQb82kDz1ddgileMesO3IZ3ePrAp-8G-ScxYkP8"
+    )
+    scopes = ["https://www.googleapis.com/auth/spreadsheets"]
+    if gcp_sa:
+        creds = Credentials.from_service_account_info(json.loads(gcp_sa), scopes=scopes)
+    else:
+        creds = Credentials.from_service_account_file("credentials.json", scopes=scopes)
+    gc = gspread.authorize(creds)
+    sh = gc.open_by_key(sheet_id)
+    return sh.worksheets()[0]
+
+
+def _parse_num(val):
+    if val is None:
+        return 0.0
+    s = str(val).replace("$", "").replace(",", "").replace("+", "").strip()
+    try:
+        return float(s)
+    except Exception:
+        return 0.0
+
+
+def _bet_num(bid):
+    try:
+        return int(str(bid).strip().split("-")[1])
+    except Exception:
+        return 0
+
+
+def build_adjustment_row(bet_id, cur_row, date_str, delta, note=""):
+    delta_r = round(float(delta), 2)
+    sgn = "+" if delta_r >= 0 else "-"
+    note_str = note or f"Hard Rock Cash Reconciliation ({sgn}${abs(delta_r):.2f})"
+    return [
+        bet_id,
+        date_str,
+        "Adjustment",
+        "Adjustment",
+        "Balance Sync",
+        "Hard Rock Cash Reconciliation",
+        0,
+        "0.00U",
+        0,
+        delta_r,
+        "Adjustment",
+        delta_r,
+        delta_r,
+        f"=ROUND(100 + SUM(M{cur_row}:M), 2)",
+        note_str,
+        "",
+    ]
+
+
+def reconcile_sheet_balance(delta=None, target_cash=None, note=""):
+    ws = _get_tracker_ws()
+    all_vals = ws.get_all_values()
+    header_idx = next((i for i, r in enumerate(all_vals) if "Bet ID" in r and "Result" in r), 15)
+
+    est_tz = datetime.timezone(datetime.timedelta(hours=-5))
+    today_str = datetime.datetime.now(est_tz).strftime("%Y-%m-%d")
+
+    max_bet_num = 0
+    total_net_pl = 0.0
+    pending_total = 0.0
+    for r in all_vals[header_idx + 1 :]:
+        if not r or not str(r[0]).strip().startswith("BET-"):
+            continue
+        bn = _bet_num(r[0])
+        if bn > max_bet_num:
+            max_bet_num = bn
+        res_l = str(r[10]).strip().lower() if len(r) > 10 else ""
+        stake = _parse_num(r[8]) if len(r) > 8 else 0.0
+        net_pl = _parse_num(r[12]) if len(r) > 12 else 0.0
+        if res_l == "pending":
+            pending_total += stake
+        elif res_l in ("won", "lost", "adjustment", "bonus", "promo"):
+            total_net_pl += net_pl
+
+    cur_br = round(100.0 + total_net_pl, 2)
+    cur_cash = round(cur_br - pending_total, 2)
+
+    if delta is None and target_cash is not None:
+        delta = round(float(target_cash) - cur_cash, 2)
+
+    if delta is None or abs(float(delta)) < 0.01:
+        print(f"No cash reconciliation needed (cur_br=${cur_br:.2f}, pending=${pending_total:.2f}, cash=${cur_cash:.2f}).")
+        return None
+
+    delta_r = round(float(delta), 2)
+    insert_row = header_idx + 2
+    bet_id = f"BET-{max_bet_num + 1:03d}"
+    row_payload = build_adjustment_row(bet_id, insert_row, today_str, delta_r, note=note)
+    ws.insert_row(row_payload, index=insert_row, value_input_option="USER_ENTERED")
+
+    new_br = round(cur_br + delta_r, 2)
+    new_cash = round(cur_cash + delta_r, 2)
+    print(
+        f"Inserted {bet_id} Adjustment ({delta_r:+.2f}) at row {insert_row}. "
+        f"Bankroll: ${cur_br:.2f} -> ${new_br:.2f} | Available Cash: ${cur_cash:.2f} -> ${new_cash:.2f}"
+    )
+    return {"bet_id": bet_id, "delta": delta_r, "new_br": new_br, "new_cash": new_cash}
+
+
+def main():
+    raw_delta = str(os.environ.get("RECONCILE_DELTA", "") or "").strip()
+    raw_target = str(os.environ.get("RECONCILE_TARGET_CASH", "") or "").strip()
+    note = str(os.environ.get("RECONCILE_NOTE", "") or "").strip()
+
+    delta = _parse_num(raw_delta) if raw_delta else None
+    target_cash = _parse_num(raw_target) if raw_target else None
+    if delta is None and target_cash is None:
+        print("RECONCILE_DELTA and RECONCILE_TARGET_CASH both empty; skipping.")
+        return
+    reconcile_sheet_balance(delta=delta, target_cash=target_cash, note=note)
+
+
+if __name__ == "__main__":
+    main()

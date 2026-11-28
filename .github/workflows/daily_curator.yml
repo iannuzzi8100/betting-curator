@@ -29,6 +29,7 @@ on:
           - curator
           - watchdog
           - weekly_digest
+          - reconcile
       regrade_bet_id:
         description: 'Optional comma-separated Bet ID(s) to re-evaluate against ESPN (e.g. BET-063)'
         required: false
@@ -39,6 +40,16 @@ on:
         required: false
         default: false
         type: boolean
+      reconcile_delta:
+        description: 'Optional signed cash balance adjustment (e.g. +4.39) when stage=reconcile'
+        required: false
+        default: ''
+        type: string
+      reconcile_target_cash:
+        description: 'Optional exact Hard Rock available cash balance (e.g. 29.84) when stage=reconcile'
+        required: false
+        default: ''
+        type: string
 
 jobs:
   run-betting-pipeline:
@@ -48,6 +59,8 @@ jobs:
     env:
       REGRADE_BET_ID: ${{ inputs.regrade_bet_id || '' }}
       IGNORE_EXPOSURE_CAP: ${{ inputs.ignore_cap || false }}
+      RECONCILE_DELTA: ${{ inputs.reconcile_delta || '' }}
+      RECONCILE_TARGET_CASH: ${{ inputs.reconcile_target_cash || '' }}
       ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       GOOGLE_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -81,6 +94,10 @@ jobs:
         continue-on-error: true
         if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && (inputs.stage == 'all' || inputs.stage == 'logger' || inputs.stage == ''))
         run: python bet_logger.py
+
+      - name: Step 0.5 - Reconcile Hard Rock Cash Balance (On-Demand Adjustment Row)
+        if: github.event_name == 'workflow_dispatch' && inputs.stage == 'reconcile'
+        run: python reconcile_balance.py
 
       - name: Step 1 - Run Settler (Every 30 Min When Bets Are Pending + Scheduled Checks)
         continue-on-error: true
