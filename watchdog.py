@@ -185,8 +185,8 @@ def evaluate_item_alerts(item, ev, comp, backed_comp, opp_comp, is_home, sum_dat
                     "message": f"🥅 GOALIE SWITCH ({kind.upper()}): {title} — Expected {expected_g}, ESPN now lists {live_g} for {b_abbr}",
                 })
 
-    # 3. Severe Line Drift / Reverse Steam Alert (Unplaced Curated Plays only)
-    if kind == "curated":
+    # 3. Severe Line Drift / Reverse Steam Alert (Unplaced Curated Plays + Already-Placed Pending Cash-Out Check)
+    if kind in ("curated", "pending"):
         odds_list = comp.get("odds") or []
         if odds_list:
             od = odds_list[0]
@@ -202,20 +202,29 @@ def evaluate_item_alerts(item, ev, comp, backed_comp, opp_comp, is_home, sum_dat
                     imp_live = _american_to_implied(live_ml)
                     if imp_orig is not None and imp_live is not None:
                         imp_delta = (imp_live - imp_orig) * 100.0
-                        # Worsened past -155 cap (steam chased past sweet spot)
-                        if live_ml < -155 and cur_odds_orig >= -155 and imp_delta >= 4.0:
-                            alerts.append({
-                                "key": f"MLCAP:{sport}:{b_abbr}:{live_ml}",
-                                "severity": "WARN",
-                                "message": f"📈 LINE PAST CAP (UNPLACED): {title} — Curated {cur_odds_orig:+d} now {live_ml:+d} (past -155 cap; do not chase)",
-                            })
-                        # Sharp reverse steam against our backed side (market dropped >= 6.5% implied prob)
-                        elif imp_delta <= -6.5:
-                            alerts.append({
-                                "key": f"REVML:{sport}:{b_abbr}:{live_ml}",
-                                "severity": "HIGH",
-                                "message": f"⚠️ REVERSE STEAM (UNPLACED): {title} — Curated {cur_odds_orig:+d} drifted to {live_ml:+d} ({imp_delta:+.1f}% implied prob drop)",
-                            })
+                        if kind == "curated":
+                            # Worsened past -155 cap (steam chased past sweet spot)
+                            if live_ml < -155 and cur_odds_orig >= -155 and imp_delta >= 4.0:
+                                alerts.append({
+                                    "key": f"MLCAP:{sport}:{b_abbr}:{live_ml}",
+                                    "severity": "WARN",
+                                    "message": f"📈 LINE PAST CAP (UNPLACED): {title} — Curated {cur_odds_orig:+d} now {live_ml:+d} (past -155 cap; do not chase)",
+                                })
+                            # Sharp reverse steam against our backed side (market dropped >= 6.5% implied prob)
+                            elif imp_delta <= -6.5:
+                                alerts.append({
+                                    "key": f"REVML:{sport}:{b_abbr}:{live_ml}",
+                                    "severity": "HIGH",
+                                    "message": f"⚠️ REVERSE STEAM (UNPLACED): {title} — Curated {cur_odds_orig:+d} drifted to {live_ml:+d} ({imp_delta:+.1f}% implied prob drop)",
+                                })
+                        elif kind == "pending":
+                            # Already-placed ticket taking sharp reverse steam (>= 6.0% implied prob drop) -> Cash-out / scratch check
+                            if imp_delta <= -6.0:
+                                alerts.append({
+                                    "key": f"CASHOUTML:{sport}:{b_abbr}:{live_ml}",
+                                    "severity": "HIGH",
+                                    "message": f"💸 CASH-OUT CHECK (PENDING): {title} — Live ESPN drifted from {cur_odds_orig:+d} to {live_ml:+d} ({imp_delta:+.1f}% implied prob drop); check injuries / Hard Rock cash-out before tipoff!",
+                                })
 
             # Point Spread drift check
             m_sp = re.search(r"([+-]\d+(?:\.\d+)?)", sel_s)
@@ -226,18 +235,26 @@ def evaluate_item_alerts(item, ev, comp, backed_comp, opp_comp, is_home, sum_dat
                     # Worse line means live_sp is lower (more negative for fav, smaller + for dog)
                     worse_by = orig_sp - live_sp
                     reverse_by = live_sp - orig_sp
-                    if worse_by >= 2.0:
-                        alerts.append({
-                            "key": f"SPCHASE:{sport}:{b_abbr}:{live_sp}",
-                            "severity": "WARN",
-                            "message": f"📈 SPREAD MOVED PAST NUMBER (UNPLACED): {title} — Curated {orig_sp:+.1f} now {live_sp:+.1f} ({worse_by:.1f} pts worse)",
-                        })
-                    elif reverse_by >= 2.0:
-                        alerts.append({
-                            "key": f"SPREV:{sport}:{b_abbr}:{live_sp}",
-                            "severity": "HIGH",
-                            "message": f"⚠️ REVERSE SPREAD STEAM (UNPLACED): {title} — Curated {orig_sp:+.1f} moved against you to {live_sp:+.1f} (+{reverse_by:.1f} pts)",
-                        })
+                    if kind == "curated":
+                        if worse_by >= 2.0:
+                            alerts.append({
+                                "key": f"SPCHASE:{sport}:{b_abbr}:{live_sp}",
+                                "severity": "WARN",
+                                "message": f"📈 SPREAD MOVED PAST NUMBER (UNPLACED): {title} — Curated {orig_sp:+.1f} now {live_sp:+.1f} ({worse_by:.1f} pts worse)",
+                            })
+                        elif reverse_by >= 2.0:
+                            alerts.append({
+                                "key": f"SPREV:{sport}:{b_abbr}:{live_sp}",
+                                "severity": "HIGH",
+                                "message": f"⚠️ REVERSE SPREAD STEAM (UNPLACED): {title} — Curated {orig_sp:+.1f} moved against you to {live_sp:+.1f} (+{reverse_by:.1f} pts)",
+                            })
+                    elif kind == "pending":
+                        if reverse_by >= 2.0:
+                            alerts.append({
+                                "key": f"CASHOUTSP:{sport}:{b_abbr}:{live_sp}",
+                                "severity": "HIGH",
+                                "message": f"💸 CASH-OUT CHECK (PENDING): {title} — Spread moved {reverse_by:.1f} pts against you ({orig_sp:+.1f} -> {live_sp:+.1f}); check injuries / Hard Rock cash-out before tipoff!",
+                            })
 
     return alerts
 
@@ -327,7 +344,7 @@ def send_telegram_message(text):
         return False
 
 
-def run_watchdog(data_path="docs/data.json", hours_ahead=6.0):
+def run_watchdog(data_path="docs/data.json", hours_ahead=10.0):
     if not os.path.exists(data_path):
         print("Watchdog: docs/data.json not found; skipping.")
         return []

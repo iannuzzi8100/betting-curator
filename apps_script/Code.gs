@@ -219,6 +219,10 @@ function buildDashboardData_() {
     } else if (resL === "push") {
       overallPushes++;
       equityCurve.push({ label: e.bet_id, bankroll: round2_(settledBankroll) });
+    } else if (resL === "adjustment" || resL === "bonus" || resL === "promo") {
+      totalNetPl += e.netPl;
+      if (e.runBrRaw > 0) settledBankroll = e.runBrRaw;
+      else settledBankroll = round2_(100.0 + totalNetPl);
     }
   }
 
@@ -306,6 +310,8 @@ function buildDashboardData_() {
     todayTickets
   );
 
+  const shadowStats = readShadowStats_(ss);
+
   return {
     live_mode: true,
     updated_at: updatedAtStr,
@@ -359,7 +365,149 @@ function buildDashboardData_() {
     curated_plays: curated.plays,
     curated_raw: curated.raw,
     equity_curve: equityCurve,
+    shadow_stats: shadowStats,
   };
+}
+
+function readShadowStats_(ss) {
+  const emptyBucket = () => ({ total: 0, wins: 0, losses: 0, pushes: 0, win_pct: 0.0, flat_units: 0.0, flat_roi: 0.0 });
+  const out = {
+    total: 0, wins: 0, losses: 0, pushes: 0, win_pct: 0.0, flat_units: 0.0, flat_roi: 0.0,
+    placed: emptyBucket(),
+    skipped: emptyBucket(),
+    by_market: { Moneyline: emptyBucket(), Spread: emptyBucket(), "Player Prop": emptyBucket(), Other: emptyBucket() },
+    by_tier: [
+      Object.assign({ label: "Tier 1 (88-99%)" }, emptyBucket()),
+      Object.assign({ label: "Tier 2 (78-87%)" }, emptyBucket()),
+      Object.assign({ label: "Tier 3 (68-77%)" }, emptyBucket()),
+    ],
+    recent: [],
+    pillar_scorecard: { total_graded: 0, min_total_graded: 25, min_pillar_n: 12, is_active: false, note: "", pillars: [] },
+  };
+  let ws;
+  try { ws = ss.getSheetByName("Shadow Grading Log"); } catch (_e) { return out; }
+  if (!ws) return out;
+  const rows = ws.getDataRange().getDisplayValues();
+  if (!rows || rows.length < 2) return out;
+
+  const acc = (bk, resL, fpl) => {
+    bk.total++;
+    if (resL === "won") bk.wins++;
+    else if (resL === "lost") bk.losses++;
+    else if (resL === "push") bk.pushes++;
+    bk.flat_units = round2_(bk.flat_units + fpl);
+  };
+  const fin = (bk) => {
+    const dec = bk.wins + bk.losses;
+    bk.win_pct = dec > 0 ? round1_((bk.wins / dec) * 100.0) : 0.0;
+    bk.flat_roi = dec > 0 ? round1_((bk.flat_units / dec) * 100.0) : 0.0;
+  };
+
+  const pillarDefs = [
+    ["mod_ml", "ModFav ML Sweet-Spot", /ModFav ML/i],
+    ["bpi_ev", "ESPN BPI/FPI +EV", /BPI\/FPI \+/i],
+    ["torvik_ev", "Bart Torvik AdjEff", /Torvik AdjEff/i],
+    ["l5_form", "Last-5 Form & Margin", /(?:Major L5 Form|L5 Edge|Hot L5)/i],
+    ["sharp_steam", "Sharp Line Steam", /Sharp Steam/i],
+    ["b2b_fatigue", "B2B / 3-in-4 Fatigue", /(?:0d-Rest B2B|3-in-4 Fatigue)/i],
+    ["goalie_edge", "NHL Goalie SV% / GSAx", /(?:NHL Goalie Mismatch|Goalie GSAx)/i],
+    ["home_road_split", "Home / Road Splits", /(?:Home\/Road Split|Road Warrior Split)/i],
+    ["net_diff", "Season Net Differential", /Season Net-Diff/i],
+    ["moneypuck_xgf", "MoneyPuck 5v5 xGF%", /MoneyPuck xGF%/i],
+  ];
+  const pStats = {};
+  pillarDefs.forEach(([k]) => { pStats[k] = { wins: 0, losses: 0, pushes: 0, flat_units: 0.0 }; });
+  let totalGradedWL = 0;
+  const parsed = [];
+
+  for (let i = 1; i < rows.length; i++) {
+    const r = rows[i];
+    if (!r || r.length < 9) continue;
+    const res = String(r[8] || "").trim();
+    const resL = res.toLowerCase();
+    if (resL !== "won" && resL !== "lost" && resL !== "push") continue;
+    if (resL === "won" || resL === "lost") totalGradedWL++;
+
+    const dt = String(r[0] || "").trim();
+    const sp = normalizeSport_(r[1] || "");
+    const mkt = String(r[2] || "Other").trim() || "Other";
+    const sel = String(r[3] || "").trim();
+    const odds = String(r[4] || "").trim();
+    const confRaw = String(r[5] || "").trim();
+    const confPct = confRaw ? Math.min(99, Math.round(parseNum_(confRaw, 0))) : null;
+    const pillarsTxt = String(r[6] || "").trim();
+    const execution = String(r[7] || "Skipped").trim();
+    const flatPl = parseNum_(r[9], 0.0);
+
+    acc(out, resL, flatPl);
+    if (execution.toLowerCase() === "placed") acc(out.placed, resL, flatPl);
+    else acc(out.skipped, resL, flatPl);
+
+    const mKey = (mkt === "Moneyline" || mkt === "Spread" || mkt === "Player Prop") ? mkt : "Other";
+    acc(out.by_market[mKey], resL, flatPl);
+
+    if (confPct !== null) {
+      if (confPct >= 88) acc(out.by_tier[0], resL, flatPl);
+      else if (confPct >= 78) acc(out.by_tier[1], resL, flatPl);
+      else if (confPct >= 68) acc(out.by_tier[2], resL, flatPl);
+    }
+
+    pillarDefs.forEach(([k, _lbl, rx]) => {
+      if (rx.test(pillarsTxt)) {
+        if (resL === "won") pStats[k].wins++;
+        else if (resL === "lost") pStats[k].losses++;
+        else pStats[k].pushes++;
+        pStats[k].flat_units = round2_(pStats[k].flat_units + flatPl);
+      }
+    });
+
+    parsed.push({
+      date: dt, sport: sp, market: mkt, selection: sel, odds: odds, confidence_pct: confPct,
+      pillars: pillarsTxt, execution: execution.toLowerCase() === "placed" ? "Placed" : "Skipped",
+      result: res, flat_pl: round2_(flatPl), score_note: String(r[10] || "").trim(), graded_at: String(r[11] || "").trim(),
+    });
+  }
+
+  fin(out);
+  fin(out.placed);
+  fin(out.skipped);
+  Object.keys(out.by_market).forEach(k => fin(out.by_market[k]));
+  out.by_tier.forEach(tb => fin(tb));
+  parsed.reverse();
+  parsed.sort((a, b) => (b.date || "").localeCompare(a.date || ""));
+  out.recent = parsed.slice(0, 30);
+
+  const minTotal = 25, minN = 12, priorN = 10.0, priorWr = 0.55;
+  const isActive = totalGradedWL >= minTotal;
+  const pillarsOut = pillarDefs.map(([k, lbl]) => {
+    const st = pStats[k];
+    const dec = st.wins + st.losses;
+    let wt = 1.0;
+    const calOn = isActive && dec >= minN;
+    if (calOn) {
+      const shrunk = (st.wins + priorN * priorWr) / (dec + priorN);
+      wt = round2_(Math.max(0.65, Math.min(1.25, 1.0 + (shrunk - priorWr) * 2.5)));
+    }
+    return {
+      key: k, label: lbl, wins: st.wins, losses: st.losses, pushes: st.pushes,
+      total: dec + st.pushes,
+      win_pct: dec > 0 ? round1_((st.wins / dec) * 100.0) : 0.0,
+      flat_units: st.flat_units,
+      flat_roi: dec > 0 ? round1_((st.flat_units / dec) * 100.0) : 0.0,
+      weight: wt,
+      active_calibrated: calOn,
+    };
+  }).sort((a, b) => (b.total > 0) - (a.total > 0) || b.flat_units - a.flat_units || b.win_pct - a.win_pct);
+
+  out.pillar_scorecard = {
+    total_graded: totalGradedWL,
+    min_total_graded: minTotal,
+    min_pillar_n: minN,
+    is_active: isActive,
+    note: isActive ? `Self-Calibrated (${totalGradedWL} shadow plays)` : `Calibration warming up (${totalGradedWL}/${minTotal})`,
+    pillars: pillarsOut,
+  };
+  return out;
 }
 
 function getLatestCuratedPlays_(feedWs, fallbackDate) {
@@ -412,7 +560,7 @@ function normalizeMatchText_(text) {
 }
 
 function extractSelectionCore_(text) {
-  let s = String(text || "").trim();
+  let s = String(text || "").replace(/\s*\[MARQUEE\]\s*/gi, " ").trim();
   s = s.replace(/^\d+\.\s*/, "").replace(/\*/g, "").trim();
   s = s.replace(/^\[[^\]]+\]\s*/, "").trim();
   const smStream = s.match(/^(?:(?:\d{1,2}:\d{2}\s*[AP]M(?:\s*[A-Z]{2,4})?)\s*)?[•·]\s*[^—]+?\([A-Za-z0-9/ ]{2,10}\)\s*[—–]\s*(.+)$/i);
@@ -547,14 +695,15 @@ function adjustCuratedPlaysForBankroll_(curated, settledBankroll, pendingTotal, 
     const oddsVal = Number(p.odds != null ? p.odds : -110);
     const bMult = oddsVal > 0 ? (oddsVal / 100.0) : (100.0 / Math.max(1, Math.abs(oddsVal)));
     const cp = Number(p.confidence_pct != null ? p.confidence_pct : 74);
-    const pWin = 0.545 + (Math.max(0, Math.min(99, cp) - 68) / 31.0) * 0.11;
+    const pWin = 0.59 + (Math.max(0, Math.min(99, cp) - 70) / 29.0) * 0.09;
     const fullK = bMult > 0 ? Math.max(0, (pWin * bMult - (1 - pWin)) / bMult) : 0;
     const spU = normalizeSport_(p.sport || "").toUpperCase();
     const selTxt = String(p.selection || title);
     const isMl = /\b(ml|moneyline|to\s+win)\b/i.test(selTxt) && !/\b(over|under)\s+\d/i.test(selTxt);
+    const isNhl = (spU === "NHL");
     const isNewLg = (spU === "UCL" || spU === "LALIGA");
-    const kMult = isNewLg ? 0.30 : (isMl ? 0.55 : 0.40);
-    const singlePct = isNewLg ? Math.min(baseSinglePct, 0.10) : baseSinglePct;
+    const kMult = (isNhl || isNewLg) ? 0.30 : (isMl ? 0.55 : 0.35);
+    const singlePct = isNhl ? Math.min(baseSinglePct, 0.08) : (isNewLg ? Math.min(baseSinglePct, 0.10) : baseSinglePct);
     let rawSt = Math.min(settledBankroll * singlePct, settledBankroll * fullK * kMult);
     if (settledBankroll < 1000.0 && bMult > 0) {
       rawSt = Math.min(rawSt, (1000.0 - settledBankroll) / bMult);
@@ -682,14 +831,14 @@ function parseCuratedPlaysText_(text) {
         curPlay.confidence_math = cmBody;
         const pm = cmBody.match(/=\s*(\d{2,3})\s*%/) || cmBody.match(/(\d{2,3})\s*%/);
         if (pm && !curPlay.is_pass) {
-          curPlay.confidence_pct = parseInt(pm[1], 10);
+          curPlay.confidence_pct = Math.min(99, parseInt(pm[1], 10));
         }
       } else if (/^game\s*(?:&|and)\s*line:/i.test(rawBullet)) {
         curPlay.game_line = rawBullet.replace(/^game\s*(?:&|and)\s*line:\s*/i, "").trim();
       } else if (/^confidence:/i.test(rawBullet)) {
         const confBody = rawBullet.replace(/^confidence:\s*/i, "").replace(/^[\s\[\]]+|[\s\[\]]+$/g, "");
         const pm = confBody.match(/(\d{2,3})\s*%/);
-        if (pm && !curPlay.is_pass) curPlay.confidence_pct = parseInt(pm[1], 10);
+        if (pm && !curPlay.is_pass) curPlay.confidence_pct = Math.min(99, parseInt(pm[1], 10));
         const parts = confBody.split("|").map(p => p.trim()).filter(Boolean);
         curPlay.confidence_tier = parts.length >= 3 ? parts[parts.length - 1] : confBody;
       } else {
@@ -722,7 +871,7 @@ function parseCuratedPlaysText_(text) {
 function parseCuratedTitleFields_(title) {
   let sport = "CFB";
   let gameTime = "";
-  let rest = title;
+  let rest = String(title || "").replace(/\s*\[MARQUEE\]\s*/gi, " ").trim();
 
   const bracket = title.match(/^\[([^\]]+)\]\s*(.*)$/);
   if (bracket) {
