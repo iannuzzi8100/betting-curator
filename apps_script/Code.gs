@@ -885,7 +885,7 @@ function parseCuratedTitleFields_(title) {
   let gameTime = "";
   let rest = String(title || "").replace(/\s*\[MARQUEE\]\s*/gi, " ").trim();
 
-  const bracket = title.match(/^\[([^\]]+)\]\s*(.*)$/);
+  const bracket = rest.match(/^\[([^\]]+)\]\s*(.*)$/);
   if (bracket) {
     const inside = bracket[1];
     rest = bracket[2].trim();
@@ -903,11 +903,13 @@ function parseCuratedTitleFields_(title) {
   }
 
   let betSeg = rest;
-  const smStream = rest.match(/^(?:(\d{1,2}:\d{2}\s*[AP]M(?:\s*[A-Z]{2,4})?)\s*)?[•·]\s*[^—]+?\(([A-Za-z0-9/ ]{2,10})\)\s*[—–]\s*(.+)$/i);
+  let matchupHdr = "";
+  const smStream = rest.match(/^(?:(\d{1,2}:\d{2}\s*[AP]M(?:\s*[A-Z]{2,4})?)\s*)?[•·]\s*([^—]+?)\s*\(([A-Za-z0-9/ ]{2,10})\)\s*[—–]\s*(.+)$/i);
   if (smStream) {
     if (smStream[1] && !gameTime) gameTime = smStream[1].trim();
-    sport = smStream[2].trim().toUpperCase();
-    betSeg = smStream[3].trim();
+    matchupHdr = smStream[2].trim();
+    sport = smStream[3].trim().toUpperCase();
+    betSeg = smStream[4].trim();
   }
 
   let odds = -110;
@@ -927,6 +929,9 @@ function parseCuratedTitleFields_(title) {
     pick = betSeg.slice(0, oddsMatch.index).trim();
   } else if (betSeg.indexOf("—") !== -1) {
     pick = betSeg.slice(0, betSeg.indexOf("—")).trim();
+  }
+  if (matchupHdr && /^(?:over|under)\s+\d+(?:\.\d+)?\b/i.test(pick)) {
+    pick = `${matchupHdr} — ${pick}`;
   }
   if (gameTime && pick && !pick.includes(gameTime)) {
     pick = pick + " (" + gameTime + ")";

@@ -71,16 +71,18 @@ def _parse_curated_title_fields(title):
 
     # Handle streamlined format: "[1:30 PM EST] • Away @ Home (League) — Bet" OR "1:30 PM EST • Away @ Home (League) — Bet"
     bet_segment = rest
+    matchup_hdr = ""
     m_stream = re.match(
-        r"^(?:(\d{1,2}:\d{2}\s*[AP]M(?:\s*[A-Z]{2,4})?)\s*)?[•·]\s*[^—]+?\(([A-Za-z0-9/ ]{2,10})\)\s*[—–]\s*(.+)$",
+        r"^(?:(\d{1,2}:\d{2}\s*[AP]M(?:\s*[A-Z]{2,4})?)\s*)?[•·]\s*([^—]+?)\s*\(([A-Za-z0-9/ ]{2,10})\)\s*[—–]\s*(.+)$",
         rest,
         flags=re.I,
     )
     if m_stream:
         if m_stream.group(1) and not game_time:
             game_time = m_stream.group(1).strip()
-        sport = m_stream.group(2).strip().upper()
-        bet_segment = m_stream.group(3).strip()
+        matchup_hdr = m_stream.group(2).strip()
+        sport = m_stream.group(3).strip().upper()
+        bet_segment = m_stream.group(4).strip()
 
     odds = -110
     m_odds = re.search(r"\(([+-]\d{3,4})\)", bet_segment) or re.search(r"\s([+-]\d{3,4})(?:\s|$|—|–)", bet_segment)
@@ -103,6 +105,8 @@ def _parse_curated_title_fields(title):
         pick = bet_segment[: m_odds.start()].strip()
     elif "—" in bet_segment:
         pick = bet_segment.split("—", 1)[0].strip()
+    if matchup_hdr and re.match(r"^(?:over|under)\s+\d+(?:\.\d+)?\b", pick, flags=re.I):
+        pick = f"{matchup_hdr} — {pick}"
     if game_time and pick and game_time not in pick:
         pick = f"{pick} ({game_time})"
 
@@ -3022,15 +3026,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
       }
       let betSeg = rest;
-      const smStream = rest.match(/^(?:(\d{1,2}:\d{2}\s*[AP]M(?:\s*[A-Z]{2,4})?)\s*)?[•·]\s*[^—]+?\(([A-Za-z0-9/ ]{2,10})\)\s*[—–]\s*(.+)$/i);
+      let matchupHdr = "";
+      const smStream = rest.match(/^(?:(\d{1,2}:\d{2}\s*[AP]M(?:\s*[A-Z]{2,4})?)\s*)?[•·]\s*([^—]+?)\s*\(([A-Za-z0-9/ ]{2,10})\)\s*[—–]\s*(.+)$/i);
       if (smStream) {
         if (smStream[1] && !gameTime) gameTime = smStream[1].trim();
-        sport = smStream[2].trim().toUpperCase();
-        betSeg = smStream[3].trim();
+        matchupHdr = smStream[2].trim();
+        sport = smStream[3].trim().toUpperCase();
+        betSeg = smStream[4].trim();
       }
       const om = betSeg.match(/\(([+-]\d{3,4})\)/) || betSeg.match(/\s([+-]\d{3,4})(?:\s|$|—|–)/);
       const sm = betSeg.match(/\$(\d+(?:\.\d{1,2})?)/) || rest.match(/\$(\d+(?:\.\d{1,2})?)/);
       let pick = om ? betSeg.slice(0, om.index).trim() : betSeg.split("—")[0].trim();
+      if (matchupHdr && /^(?:over|under)\s+\d+(?:\.\d+)?\b/i.test(pick)) {
+        pick = `${matchupHdr} — ${pick}`;
+      }
       if (gameTime && pick && !pick.includes(gameTime)) pick += ` (${gameTime})`;
       return {
         sport: normalizeSport(sport),
