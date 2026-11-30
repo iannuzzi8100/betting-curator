@@ -108,6 +108,8 @@ def extract_game_injury_impact(sum_data, label, a_abbr, h_abbr, a_name, h_name):
     inj_blocks = (sum_data or {}).get("injuries") or []
     out_by_abbr = {a_abbr: [], h_abbr: []}
     qb_out_by_abbr = {a_abbr: [], h_abbr: []}
+    out_names = set()
+    questionable_names = set()
 
     a_low = _norm_exact(a_name)
     h_low = _norm_exact(h_name)
@@ -128,15 +130,21 @@ def extract_game_injury_impact(sum_data, label, a_abbr, h_abbr, a_name, h_name):
         if not side_abbr:
             continue
 
+        out_names_team = set()
         for item in (block.get("injuries") or []):
             status = str(item.get("status", "") or "").strip().lower()
-            if status not in ("out", "doubtful", "injured reserve", "suspension"):
-                continue
             ath = item.get("athlete") or {}
             p_name = str(ath.get("displayName") or ath.get("shortName") or "").strip()
             pos = str((ath.get("position") or {}).get("abbreviation", "") or "").strip().upper()
             if not p_name:
                 continue
+            if status in ("questionable", "day-to-day", "probable"):
+                if status in ("questionable", "day-to-day"):
+                    questionable_names.add(_norm_exact(p_name))
+                continue
+            if status not in ("out", "doubtful", "injured reserve", "suspension"):
+                continue
+            out_names.add(_norm_exact(p_name))
             # Filter out long-term IR noise on NFL/CFB unless QB; focus on Out / Doubtful active impact
             if lbl in ("NFL", "CFB") and status == "injured reserve" and pos != "QB":
                 continue
@@ -170,6 +178,8 @@ def extract_game_injury_impact(sum_data, label, a_abbr, h_abbr, a_name, h_name):
         "penalties": penalties,
         "boosts": boosts,
         "outs": out_by_abbr,
+        "out_names": out_names,
+        "questionable_names": questionable_names,
         "tags": tags,
     }
 
@@ -317,6 +327,7 @@ def extract_season_net_differential(sum_data, home_comp, away_comp, label, a_abb
     standings = (sum_data or {}).get("standings") or {}
     groups = standings.get("groups") or []
     abbr_map = {}
+    tot_pace_map = {}
     for grp in groups:
         for ent in ((grp.get("standings") or {}).get("entries") or []):
             t_ab = str((ent.get("team") or {}).get("abbreviation", "") or "").upper()
@@ -339,14 +350,21 @@ def extract_season_net_differential(sum_data, home_comp, away_comp, label, a_abb
                 abbr_map[t_ab] = st_map["pointdifferential"] / gp
             elif "pointsfor" in st_map and "pointsagainst" in st_map and gp and gp > 0:
                 abbr_map[t_ab] = (st_map["pointsfor"] - st_map["pointsagainst"]) / gp
+            if "avgpointsfor" in st_map and "avgpointsagainst" in st_map:
+                tot_pace_map[t_ab] = st_map["avgpointsfor"] + st_map["avgpointsagainst"]
+            elif "pointsfor" in st_map and "pointsagainst" in st_map and gp and gp > 0:
+                tot_pace_map[t_ab] = (st_map["pointsfor"] + st_map["pointsagainst"]) / gp
 
     if str(a_abbr).upper() in abbr_map:
         a_diff = round(abbr_map[str(a_abbr).upper()], 2)
     if str(h_abbr).upper() in abbr_map:
         h_diff = round(abbr_map[str(h_abbr).upper()], 2)
 
+    a_tot_pace = tot_pace_map.get(str(a_abbr).upper())
+    h_tot_pace = tot_pace_map.get(str(h_abbr).upper())
+
     # Fallback: check competitor.statistics on scoreboard (e.g. avgPoints / avgPointsAgainst)
-    if a_diff is None or h_diff is None:
+    if a_diff is None or h_diff is None or a_tot_pace is None or h_tot_pace is None:
         for comp_obj, is_home in ((away_comp, False), (home_comp, True)):
             st_list = (comp_obj or {}).get("statistics") or []
             s_m = {}
@@ -358,10 +376,23 @@ def extract_season_net_differential(sum_data, home_comp, away_comp, label, a_abb
                     pass
             if "avgpoints" in s_m and "avgpointsallowed" in s_m:
                 d_val = round(s_m["avgpoints"] - s_m["avgpointsallowed"], 2)
-                if is_home and h_diff is None:
-                    h_diff = d_val
-                elif not is_home and a_diff is None:
-                    a_diff = d_val
+                t_val = round(s_m["avgpoints"] + s_m["avgpointsallowed"], 2)
+                if is_home:
+                    if h_diff is None:
+                        h_diff = d_val
+                    if h_tot_pace is None:
+                        h_tot_pace = t_val
+                else:
+                    if a_diff is None:
+                        a_diff = d_val
+                    if a_tot_pace is None:
+                        a_tot_pace = t_val
+
+    season_tot_avg = (
+        round((a_tot_pace + h_tot_pace) / 2.0, 1)
+        if (a_tot_pace is not None and h_tot_pace is not None and (a_tot_pace + h_tot_pace) > 0)
+        else None
+    )
 
     edge_side = None
     edge_pts = 0
@@ -395,6 +426,7 @@ def extract_season_net_differential(sum_data, home_comp, away_comp, label, a_abb
     return {
         "a_diff": a_diff,
         "h_diff": h_diff,
+        "season_tot_avg": season_tot_avg,
         "edge_side": edge_side,
         "edge_pts": edge_pts,
         "regression_sides": regression_sides,
@@ -821,4 +853,311 @@ def prefetch_espn_summaries(sport, league, event_ids, max_workers=8, timeout=10)
             except Exception:
                 continue
     return results
+
+
+# ---------------------------------------------------------------------------
+# 9. Quant Player Prop Engine (Free ESPN L10 Game Logs + Teammate-OUT Usage)
+# ---------------------------------------------------------------------------
+def prefetch_espn_player_gamelogs(sport, league, athlete_ids, max_workers=6, timeout=8):
+    """
+    Fetches ESPN free athlete gamelog JSON payloads concurrently for candidate player props.
+    Endpoint: https://site.web.api.espn.com/apis/common/v3/sports/{sport}/{league}/athletes/{id}/gamelog
+    Returns dict[athlete_id -> gamelog_json_dict].
+    """
+    uniq_ids = [str(aid).strip() for aid in dict.fromkeys(athlete_ids or []) if str(aid).strip()]
+    if not uniq_ids:
+        return {}
+
+    def _fetch_one(aid):
+        url = f"https://site.web.api.espn.com/apis/common/v3/sports/{sport}/{league}/athletes/{aid}/gamelog"
+        try:
+            r = requests.get(url, timeout=timeout)
+            if r.status_code == 200:
+                return aid, r.json()
+        except Exception:
+            pass
+        return aid, {}
+
+    results = {}
+    workers = max(1, min(int(max_workers or 6), len(uniq_ids)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [pool.submit(_fetch_one, aid) for aid in uniq_ids]
+        for f in as_completed(futs):
+            try:
+                aid, payload = f.result()
+                if payload:
+                    results[aid] = payload
+            except Exception:
+                continue
+    return results
+
+
+def _parse_stat_num(val):
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s or s in ("--", "-", "N/A"):
+        return None
+    # Handle made-attempted strings like "3-7" for 3PT
+    if "-" in s and not s.startswith("-"):
+        s = s.split("-", 1)[0].strip()
+    try:
+        return float(s)
+    except Exception:
+        return None
+
+
+def extract_prop_l10_stats(gamelog_json, prop_name):
+    """
+    Extracts up to the last 10 regular-season/recent game values for a given ESPN prop type
+    from an athlete gamelog payload. Returns dict {n, vals, l10_avg, l5_avg} or None.
+    """
+    if not isinstance(gamelog_json, dict) or not gamelog_json:
+        return None
+
+    labels = [str(x or "").upper().strip() for x in (gamelog_json.get("labels") or [])]
+    names = [str(x or "").lower().strip() for x in (gamelog_json.get("names") or [])]
+    if not labels and not names:
+        return None
+
+    def _find_idx(label_cands, name_cands=()):
+        for nc in name_cands:
+            for i, nm in enumerate(names):
+                if nm == nc:
+                    return i
+        for lc in label_cands:
+            for i, lb in enumerate(labels):
+                if lb == lc:
+                    return i
+        return None
+
+    p_low = str(prop_name or "").lower().strip()
+    # Map ESPN prop name -> stat extraction recipe
+    recipe = None
+    if "pts, reb, & ast" in p_low or p_low == "pra":
+        i_p = _find_idx(("PTS",), ("points",))
+        i_r = _find_idx(("REB",), ("totalrebounds", "rebounds"))
+        i_a = _find_idx(("AST",), ("assists",))
+        if i_p is not None and i_r is not None and i_a is not None:
+            recipe = ("sum", (i_p, i_r, i_a))
+    elif "total points" in p_low:
+        i_p = _find_idx(("PTS",), ("points",))
+        if i_p is not None:
+            recipe = ("single", (i_p,))
+        else:
+            i_g = _find_idx(("G",), ("goals",))
+            i_a = _find_idx(("A",), ("assists",))
+            if i_g is not None and i_a is not None:
+                recipe = ("sum", (i_g, i_a))
+    elif "rebounds" in p_low:
+        i_r = _find_idx(("REB",), ("totalrebounds", "rebounds"))
+        if i_r is not None:
+            recipe = ("single", (i_r,))
+    elif "assists" in p_low:
+        i_a = _find_idx(("AST", "A"), ("assists",))
+        if i_a is not None:
+            recipe = ("single", (i_a,))
+    elif "3-point" in p_low or "threes" in p_low:
+        i_3 = _find_idx(("3PT", "3PM"), ("threepointfieldgoalsmade-threepointfieldgoalsattempted", "threepointfieldgoalsmade"))
+        if i_3 is not None:
+            recipe = ("single", (i_3,))
+    elif "shots on goal" in p_low or "sog" in p_low:
+        i_s = _find_idx(("SOG", "S"), ("shotstotal", "shotsongoal", "shots"))
+        if i_s is not None:
+            recipe = ("single", (i_s,))
+    elif "passing yards" in p_low:
+        i_y = _find_idx(("YDS",), ("passingyards",))
+        if i_y is not None:
+            recipe = ("single", (i_y,))
+    elif "rushing yards" in p_low:
+        i_y = _find_idx(("YDS",), ("rushingyards",))
+        if i_y is not None:
+            recipe = ("single", (i_y,))
+    elif "receiving yards" in p_low:
+        i_y = _find_idx(("YDS",), ("receivingyards",))
+        if i_y is not None:
+            recipe = ("single", (i_y,))
+    elif "receptions" in p_low:
+        i_c = _find_idx(("REC",), ("receptions",))
+        if i_c is not None:
+            recipe = ("single", (i_c,))
+    elif "passing touchdowns" in p_low:
+        i_t = _find_idx(("TD",), ("passingtouchdowns",))
+        if i_t is not None:
+            recipe = ("single", (i_t,))
+
+    if not recipe:
+        return None
+
+    # Walk seasonTypes -> categories -> events (most recent first in ESPN gamelog)
+    vals = []
+    for stype in (gamelog_json.get("seasonTypes") or []):
+        for cat in (stype.get("categories") or []):
+            for ev in (cat.get("events") or []):
+                st_arr = ev.get("stats") or []
+                if not st_arr:
+                    continue
+                mode, idxs = recipe
+                if any(ix >= len(st_arr) for ix in idxs):
+                    continue
+                nums = [_parse_stat_num(st_arr[ix]) for ix in idxs]
+                if any(v is None for v in nums):
+                    continue
+                vals.append(sum(nums) if mode == "sum" else nums[0])
+                if len(vals) >= 10:
+                    break
+            if len(vals) >= 10:
+                break
+        if len(vals) >= 10:
+            break
+
+    if not vals:
+        return None
+    l5 = vals[:5]
+    return {
+        "n": len(vals),
+        "vals": vals,
+        "l10_avg": round(sum(vals) / len(vals), 2),
+        "l5_avg": round(sum(l5) / len(l5), 2),
+    }
+
+
+def score_quant_player_prop(
+    label,
+    prop_name,
+    dir_side,
+    cur_line,
+    cur_odds,
+    imp_shift,
+    gamelog_stats,
+    player_name="",
+    team_abbr="",
+    injury_info=None,
+    weather_info=None,
+):
+    """
+    Deterministic Quant Player Prop Confidence Meter combining:
+    1. Free ESPN L10 Boxscore Hit Rate (requires >= 5 games)
+    2. L5 Recent Average Cushion vs Posted Prop Line
+    3. ESPN Core API Prop Line/Juice Steam
+    4. Teammate-OUT Usage/Minutes Spike (while excluding injured/questionable players)
+    5. Severe NFL Weather (passing props) & Odds Sweet-Spot (-145 to +115)
+    Returns (score: int, reasons: list[str], is_verified: bool).
+    Only props with n >= 5, L10 hit rate >= 70%, and >= 2 independent signals earn `is_verified=True`.
+    """
+    if cur_odds is None or cur_odds < -155 or cur_odds > 130 or cur_line is None:
+        return 0, [], False
+
+    inj = injury_info or {}
+    p_norm = _norm_exact(player_name)
+    # Never bet a player who is Out, Doubtful, or Questionable themselves
+    if p_norm and (p_norm in (inj.get("out_names") or set()) or p_norm in (inj.get("questionable_names") or set())):
+        return 0, ["Player On Injury Report (Skip)"], False
+
+    score = 50
+    reasons = []
+    pillars = 0
+    indep_edges = 0
+    is_over = str(dir_side or "").strip().lower() == "over"
+
+    # Pillar 1: L10 Boxscore Hit Rate & L5 Average Cushion
+    hit_rate = 0.0
+    n_games = 0
+    if gamelog_stats and gamelog_stats.get("n", 0) >= 5:
+        vals = gamelog_stats["vals"]
+        n_games = len(vals)
+        hits = sum(1 for v in vals if (v > cur_line if is_over else v < cur_line))
+        hit_rate = (hits / n_games) * 100.0
+        l5_avg = float(gamelog_stats["l5_avg"])
+        l10_avg = float(gamelog_stats["l10_avg"])
+
+        if hit_rate >= 80.0:
+            score += 16
+            pillars += 1
+            indep_edges += 1
+            reasons.append(f"L10 Hit Rate {hits}/{n_games} ({hit_rate:.0f}%) (+16)")
+        elif hit_rate >= 70.0:
+            score += 11
+            pillars += 1
+            indep_edges += 1
+            reasons.append(f"L10 Hit Rate {hits}/{n_games} ({hit_rate:.0f}%) (+11)")
+        elif hit_rate <= 40.0:
+            score -= 15
+            reasons.append(f"Weak L10 Hit Rate {hits}/{n_games} ({hit_rate:.0f}%) (-15)")
+
+        # L5 recent trend cushion relative to posted line
+        denom = max(1.0, abs(cur_line))
+        cush_pct = ((l5_avg - cur_line) / denom * 100.0) if is_over else ((cur_line - l5_avg) / denom * 100.0)
+        if cush_pct >= 15.0 and ((l10_avg > cur_line) if is_over else (l10_avg < cur_line)):
+            score += 9
+            pillars += 1
+            indep_edges += 1
+            reasons.append(f"L5 Avg {l5_avg:.1f} vs {cur_line:g} (+{cush_pct:.0f}% cushion) (+9)")
+        elif cush_pct >= 8.0:
+            score += 5
+            pillars += 1
+            indep_edges += 1
+            reasons.append(f"L5 Avg {l5_avg:.1f} vs {cur_line:g} (+5)")
+        elif cush_pct <= -8.0:
+            score -= 10
+            reasons.append(f"L5 Avg {l5_avg:.1f} Opposes Line (-10)")
+
+    # Pillar 2: Prop Juice/Line Steam
+    if imp_shift >= 7.0:
+        score += 10
+        pillars += 1
+        indep_edges += 1
+        reasons.append(f"Sharp Prop Steam +{imp_shift:.1f}% (+10)")
+    elif imp_shift >= 4.0:
+        score += 7
+        pillars += 1
+        indep_edges += 1
+        reasons.append(f"Prop Juice Steam +{imp_shift:.1f}% (+7)")
+
+    # Pillar 3: Teammate-OUT Usage / Minutes Boost (Over only, healthy player on injured rotation)
+    team_outs = (inj.get("outs") or {}).get(team_abbr) or []
+    if is_over and len(team_outs) >= 2 and label in ("NBA", "NHL", "NFL"):
+        score += 7
+        pillars += 1
+        indep_edges += 1
+        reasons.append(f"Teammate-OUT Usage Spike ({len(team_outs)} out) (+7)")
+
+    # Pillar 4: NFL Severe Outdoor Weather (Passing Props)
+    if (
+        str(label or "").upper() == "NFL"
+        and (weather_info or {}).get("severe")
+        and prop_name in ("Total Passing Yards", "Total Passing Touchdowns")
+    ):
+        if is_over:
+            score -= 8
+            reasons.append("Severe Wind/Precip (-8)")
+        else:
+            score += 6
+            pillars += 1
+            indep_edges += 1
+            reasons.append("Severe Wind/Precip Under (+6)")
+
+    # Pillar 5: Odds Sweet-Spot & Confluence
+    if -145 <= cur_odds <= 115:
+        score += 4
+        reasons.append(f"Prop Odds Sweet-Spot ({cur_odds:+d}) (+4)")
+    elif -155 <= cur_odds < -145:
+        score += 1
+        reasons.append(f"Playable Odds ({cur_odds:+d}) (+1)")
+
+    if pillars >= 3 and indep_edges >= 2:
+        score += 6
+        reasons.append(f"{pillars}-Signal Prop Confluence (+6)")
+    elif pillars >= 2 and indep_edges >= 2:
+        score += 3
+        reasons.append("2-Signal Prop Confluence (+3)")
+
+    is_verified = (n_games >= 5 and hit_rate >= 70.0 and indep_edges >= 2)
+    if not is_verified and score > 75:
+        score = 75
+        reasons.append("Unverified Prop Cap (<=75%)")
+
+    final_score = max(25, min(94, int(round(score))))
+    return final_score, reasons, is_verified
+
 

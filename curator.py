@@ -326,8 +326,9 @@ Recent Bets:
 
 ### 4. STRICT TIER 1 & TIER 2 ONLY + MARQUEE BEST-BET RULES (10 HARD MANDATES):
 1. **STRICT TIER 1 & TIER 2 ONLY (`>= 78%` CONFIDENCE FLOOR — ZERO LOW-CONFIDENCE OR PASS ROWS):**
-   - **ONLY** include plays scoring **Tier 1 (`88%–99%`)** or **Tier 2 (`78%–87%`)** from the pre-computed `[CONFIDENCE METER: XX% ...]` and `[MARQUEE BEST BET]` tags in Section 3.
-   - **DETERMINISTIC SCORE ANCHOR (ZERO INFLATION):** Copy the exact `[CONFIDENCE METER: XX%]` score from Section 3 verbatim (adjust by at most `-5%` to `+3%` ONLY for verified breaking injury/lineup news; NEVER invent extra bonus points or inflate single-book player props past `75%`).
+   - **ONLY** include plays scoring **Tier 1 (`88%–99%`)** or **Tier 2 (`78%–87%`)** from the pre-computed `[CONFIDENCE METER: XX% ...]` tags in Section 3 across **ALL quant markets**: Full-Game Sides (`[LEAGUE QUANT]`), Deterministic Game Totals (`[LEAGUE TOTAL QUANT]`), L10-Verified Player Props (`[QUANT PROP VERIFIED]`), and `[MARQUEE BEST BET]` tags.
+   - **INTRA-GAME BEST-MARKET SELECTION:** If a game's Full-Game ML/Spread is below `78%`, check its `[LEAGUE TOTAL QUANT]` (Game Total Over/Under) and `[QUANT PROP VERIFIED]` (L10 Boxscore + Injury-Usage Player Props) — pick the single highest-confidence `78%+` bet from that game!
+   - **DETERMINISTIC SCORE ANCHOR (ZERO INFLATION):** Copy the exact `[CONFIDENCE METER: XX%]` score from Section 3 verbatim (adjust by at most `-5%` to `+3%` ONLY for verified breaking injury/lineup news; NEVER invent extra bonus points or inflate unverified single-book player props past `75%`).
    - **NEVER** include any play below `78%` (no Tier 3, no leans, no `PASS` rows). If a window has no `78%+` play, simply omit that window.
    - Cover remaining upcoming games strictly after `{est_now.strftime('%I:%M %p EST').lstrip('0')}` in chronological order.
    - {league_rule}
@@ -459,7 +460,7 @@ def _extract_intel_confidence_index(intel_text):
             for w in re.findall(r"[A-Za-z]{3,}", prefix)
             if w.lower() not in stop_words
         }
-        has_pinnacle = bool(re.search(r"Pinnacle|Multi-Book Sharp Consensus", ln, flags=re.I))
+        has_pinnacle = bool(re.search(r"Pinnacle|Multi-Book Sharp Consensus|QUANT PROP VERIFIED", ln, flags=re.I))
         if toks:
             entries.append({"sport": sp, "score": score_i, "tokens": toks, "has_pinnacle": has_pinnacle})
     return entries
@@ -501,7 +502,7 @@ def _filter_and_size_gemini_slate(txt, ledger_meta, intel_text=""):
     Post-processes Gemini's curated slate with our exact Tier 1/2 (>=78%) & Half-Kelly engine so that:
     - Each play's confidence % is anchored within [-5%, +3%] of Python's deterministic Section 3
       [CONFIDENCE METER: XX%] score (preventing LLM score inflation).
-    - Unmodeled single-book Player Props (without Pinnacle/Multi-Book Sharp Consensus) are capped <= 75%.
+    - Unmodeled single-book Player Props (without Pinnacle/Multi-Book Sharp Consensus or QUANT PROP VERIFIED L10 backing) are capped <= 75%.
     - Any explicit PASS, sub-78% (Tier 3/4), or low-edge play whose Half-Kelly stake rounds below $2.00 is dropped
       before reaching Telegram or Curator Feed.
     - Surviving plays have exact $0.50-rounded Half-Kelly $XX.XX (X.XU) wagers and clean 1..N numbering.
@@ -596,10 +597,10 @@ def _filter_and_size_gemini_slate(txt, ledger_meta, intel_text=""):
                 conf_pct = clamped_c
                 anchored_changed = True
 
-        # Quarantine unmodeled single-book Player Props (<= 75%) unless backed by Pinnacle / Multi-Book Consensus
+        # Quarantine unmodeled single-book Player Props (<= 75%) unless backed by Pinnacle / Multi-Book Consensus OR L10 Quant Prop Verification
         if _is_player_prop_pick(pick_seg, clean_hl):
             has_sharp_consensus = bool(intel_hit and intel_hit.get("has_pinnacle")) or bool(
-                re.search(r"Pinnacle|Multi-Book Sharp Consensus", " ".join(blk["sublines"]), flags=re.I)
+                re.search(r"Pinnacle|Multi-Book Sharp Consensus|QUANT PROP VERIFIED|L10 Hit Rate", " ".join(blk["sublines"]), flags=re.I)
             )
             if not has_sharp_consensus and (conf_pct is None or conf_pct > 75):
                 conf_pct = 75
@@ -768,14 +769,89 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
             "is_marquee": True,
         })
 
-    # Pass 2: Parse standard [LEAGUE QUANT] lines (strictly Tier 1 & Tier 2 >= 78% only)
+    # Pass 2: Parse standard [LEAGUE QUANT], [LEAGUE TOTAL QUANT], and [QUANT PROP VERIFIED] lines (strictly Tier 1 & Tier 2 >= 78% only)
+    # Collect per-matchup best play across Side, Game Total, and Verified Player Prop so every game surfaces its strongest 78%+ edge.
+    per_game_best = {}
+    for mk_k in seen_matchups:
+        per_game_best[mk_k] = 999  # Marquee Pass 1 takes priority
+
     for ln in (intel_text or "").splitlines():
-        if "[CONFIDENCE METER:" not in ln or "QUANT]" not in ln:
+        if "[CONFIDENCE METER:" not in ln:
             continue
         if "DO NOT CHASE LATE" in ln:
             continue
+        is_total_q = "TOTAL QUANT]" in ln
+        is_side_q = ("QUANT]" in ln and not is_total_q)
+        is_prop_q = ("[QUANT PROP VERIFIED]" in ln and "PROP STEAM]" in ln)
+        if not (is_side_q or is_total_q or is_prop_q):
+            continue
+
+        if is_prop_q:
+            m_ph = re.match(
+                r"^\s*-\s*\[([A-Z0-9]+)\s+PROP\s+STEAM\]\s*\[WINDOW\s*(\d+):[^\]]*\]\s*\(([^)]+)\)\s*(.+?)\s*\(([^)]+)\)\s+(.+?)\s*\[QUANT PROP VERIFIED\]",
+                ln.strip(),
+            )
+            if not m_ph:
+                continue
+            league = m_ph.group(1).strip().upper()
+            if league in ("CBB", "NCAAB"):
+                league = "NCAAM"
+            if allowed_leagues and league not in allowed_leagues:
+                continue
+            win_num = int(m_ph.group(2))
+            time_est = m_ph.group(3).strip()
+            p_name = m_ph.group(4).strip()
+            matchup = m_ph.group(5).strip()
+            prop_tail = m_ph.group(6).strip()
+            rest_body = ln.strip()
+            m_cm = re.search(
+                r"\[CONFIDENCE METER:\s*(\d{2,3})%\s*\|[^|]+\|\s*([^->\]]+?)(?:\s*->\s*Top Play:\s*([^\]]+))?\]",
+                rest_body,
+            )
+            if not m_cm:
+                continue
+            conf_pct = min(99, int(m_cm.group(1)))
+            if conf_pct < 78:
+                continue
+            tier_txt = m_cm.group(2).strip()
+            top_play_full = (m_cm.group(3) or "").strip()
+            pick_str = f"{p_name} {prop_tail}"
+            reasons_str = ""
+            if top_play_full:
+                m_pr = re.match(r"^(.+?\([+-]\d{3,4}\))\s*\((.+)\)$", top_play_full)
+                if m_pr:
+                    pick_str = m_pr.group(1).strip()
+                    reasons_str = m_pr.group(2).strip()
+            m_odds = re.search(r"\(([+-]\d{3,4})\)", pick_str)
+            if m_odds:
+                o_int = int(m_odds.group(1))
+                if o_int < -155 or o_int > 130:
+                    continue
+            t_min = _time_to_min(time_est)
+            if t_min < now_min - 5:
+                continue
+            mk_key = f"{league}:{matchup.lower()}"
+            if per_game_best.get(mk_key, -1) >= conf_pct:
+                continue
+            per_game_best[mk_key] = conf_pct
+            candidates = [c for c in candidates if f"{c['league']}:{c['matchup'].lower()}" != mk_key]
+            candidates.append({
+                "win_num": win_num,
+                "t_min": t_min,
+                "time_est": time_est,
+                "league": league,
+                "matchup": matchup,
+                "pick": pick_str,
+                "conf_pct": conf_pct,
+                "tier": tier_txt,
+                "reasons": reasons_str or "Quant Prop Verified (L10 + Usage)",
+                "game_line": f"Quant Player Prop | {matchup}",
+                "is_marquee": False,
+            })
+            continue
+
         m_hdr = re.match(
-            r"^\s*-\s*\[([A-Z0-9]+)\s+QUANT\]\s*\[WINDOW\s*(\d+):[^\]]*\]\s*\(([^)]+)\)\s*(.+?)\s*->\s*(.+)$",
+            r"^\s*-\s*\[([A-Z0-9]+)(?:\s+TOTAL)?\s+QUANT\]\s*\[WINDOW\s*(\d+):[^\]]*\]\s*\(([^)]+)\)\s*(.+?)\s*->\s*(.+)$",
             ln.strip(),
         )
         if not m_hdr:
@@ -796,7 +872,7 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
         )
         if not m_cm:
             continue
-        conf_pct = int(m_cm.group(1))
+        conf_pct = min(99, int(m_cm.group(1)))
         if conf_pct < 78:
             continue
         tier_txt = m_cm.group(2).strip()
@@ -821,23 +897,23 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
             o_int = int(m_odds.group(1))
             if o_int < -155 or o_int > 130:
                 continue
-        m_sp = re.search(r"\s(-\d+(?:\.\d+)?)\b", pick_str)
-        if m_sp:
-            sp_val = float(m_sp.group(1))
-            max_lay = -7.5 if league == "CFB" else -6.5
-            if sp_val < max_lay:
-                continue
+        if not is_total_q:
+            m_sp = re.search(r"\s(-\d+(?:\.\d+)?)\b", pick_str)
+            if m_sp:
+                sp_val = float(m_sp.group(1))
+                max_lay = -7.5 if league == "CFB" else -6.5
+                if sp_val < max_lay:
+                    continue
 
         # Clean matchup & expand abbr in pick_str (e.g. "ARS ML" -> "Arsenal ML")
         rec_m = re.search(r"\(([^()]*@[^()]*)\)\s*$", matchup_and_rec)
         matchup = matchup_and_rec[: rec_m.start()].strip() if rec_m else matchup_and_rec
         rec_raw = rec_m.group(1).strip() if rec_m else ""
         mk_key = f"{league}:{matchup.lower()}"
-        if mk_key in seen_matchups:
+        if per_game_best.get(mk_key, -1) >= conf_pct:
             continue
-        seen_matchups.add(mk_key)
 
-        if "@" in matchup:
+        if "@" in matchup and not is_total_q:
             a_full, h_full = [x.strip() for x in matchup.split("@", 1)]
             if "@" in rec_raw:
                 a_rec_part, h_rec_part = [x.strip() for x in rec_raw.split("@", 1)]
@@ -852,6 +928,8 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
         if t_min < now_min - 5:
             continue
 
+        per_game_best[mk_key] = conf_pct
+        candidates = [c for c in candidates if f"{c['league']}:{c['matchup'].lower()}" != mk_key]
         odds_part = rest_body.split("->")[0].strip()
         game_line = f"{matchup_and_rec} | {odds_part}"
         candidates.append({
