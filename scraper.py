@@ -1294,6 +1294,213 @@ def _compute_matchup_confidence(
     return f"[CONFIDENCE METER: {final_score}% | {bar} | {tier} -> Top Play: {best_pick_label} ({', '.join(best_reasons)})]"
 
 
+def _compute_total_confidence(
+    label,
+    a_abbr,
+    h_abbr,
+    t_open,
+    t_close,
+    t_over_odds,
+    t_under_odds,
+    l5_totals,
+    net_diff_info=None,
+    weather_info=None,
+    density_info=None,
+    b2b_teams=None,
+    a_name="",
+    h_name="",
+    parsed_goalies=None,
+    moneypuck_info=None,
+    injury_info=None,
+    tags=None,
+):
+    """
+    Deterministic 0-99 Confidence Meter for Full-Game Totals (Over / Under) across NBA, NCAAM, NFL, CFB, NHL & Soccer.
+    Combines independent quantitative signals:
+    1. Sharp Total Line Steam (Open vs Close O/U; auto-kill chased totals)
+    2. Combined L5 Game-Total Scoring Pace vs Posted O/U
+    3. Season Scoring Tempo Confirmation (avg PF + PA vs Posted O/U)
+    4. Situational Totals Drivers (Outdoor NFL/CFB Weather, Dual B2B/3-in-4 Fatigue, NHL Goalie Duel SV%/GSAx, Key Offensive Outs)
+    5. Odds Sweet-Spot & Multi-Signal Confluence (requires >= 2 independent signals to clear 75%).
+    Returns (best_score: int, best_pick: str, best_reasons: list[str]) or (0, "", []).
+    """
+    if t_close is None or t_close <= 0:
+        return 0, "", []
+
+    lbl = str(label or "").upper()
+    is_low_scoring = lbl in ("NHL", "EPL", "UCL", "LALIGA")
+    is_fb = lbl in ("NFL", "CFB")
+    o_odds = t_over_odds if t_over_odds is not None else -110
+    u_odds = t_under_odds if t_under_odds is not None else -110
+
+    exp_l5 = None
+    if l5_totals and a_abbr in l5_totals and h_abbr in l5_totals:
+        exp_l5 = round((float(l5_totals[a_abbr]) + float(l5_totals[h_abbr])) / 2.0, 1)
+    season_tot = (net_diff_info or {}).get("season_tot_avg")
+
+    w_info = weather_info or {}
+    dens = density_info or {}
+    b2b = b2b_teams or set()
+    inj = injury_info or {}
+    pg = parsed_goalies or {}
+    mp_gsax = (moneypuck_info or {}).get("gsax") or {}
+
+    best_score = 0
+    best_pick = ""
+    best_reasons = []
+
+    for side_lbl, s_odds in (("Over", o_odds), ("Under", u_odds)):
+        if s_odds < -155 or s_odds > 130:
+            continue
+        is_over = side_lbl == "Over"
+        score = 50
+        pillars = 0
+        indep_edges = 0
+        is_chased = False
+        reasons = []
+
+        # Pillar T1: Sharp Total Line Steam (Open vs Close)
+        if t_open is not None:
+            delta = t_close - t_open
+            mag = abs(delta)
+            aligned = (delta > 0 and is_over) or (delta < 0 and not is_over)
+            chase_cap = 1.0 if is_low_scoring else (3.5 if is_fb else 4.5)
+            steam_min = 0.5 if is_low_scoring else (1.0 if is_fb else 1.5)
+            if mag >= chase_cap and aligned:
+                score -= 25
+                is_chased = True
+                reasons.append(f"Late Chased Total Steam {t_open:g}->{t_close:g} (-25)")
+            elif mag >= steam_min:
+                if aligned:
+                    score += 14
+                    pillars += 1
+                    indep_edges += 1
+                    reasons.append(f"Sharp Total Steam {t_open:g}->{t_close:g} (+14)")
+                else:
+                    score -= 12
+                    reasons.append(f"Fighting Reverse Total Steam {t_open:g}->{t_close:g} (-12)")
+
+        # Pillar T2: Combined L5 Game-Total Scoring Pace vs Posted O/U
+        if exp_l5 is not None:
+            pace_diff = (exp_l5 - t_close) if is_over else (t_close - exp_l5)
+            hi_th = 0.85 if is_low_scoring else (6.0 if is_fb else 9.0)
+            mid_th = 0.45 if is_low_scoring else (3.5 if is_fb else 5.5)
+            if pace_diff >= hi_th:
+                score += 12
+                pillars += 1
+                indep_edges += 1
+                reasons.append(f"L5 Total Pace {exp_l5:.1f} vs {t_close:g} (+12)")
+            elif pace_diff >= mid_th:
+                score += 8
+                pillars += 1
+                indep_edges += 1
+                reasons.append(f"L5 Total Pace {exp_l5:.1f} vs {t_close:g} (+8)")
+            elif pace_diff <= -mid_th:
+                score -= 8
+                reasons.append(f"L5 Pace Opposes {side_lbl} ({exp_l5:.1f}) (-8)")
+
+        # Pillar T3: Season Scoring Tempo Confirmation (avg PF + PA vs O/U)
+        if season_tot is not None:
+            s_diff = (season_tot - t_close) if is_over else (t_close - season_tot)
+            s_th = 0.45 if is_low_scoring else (4.0 if is_fb else 6.0)
+            if s_diff >= s_th:
+                score += 8
+                pillars += 1
+                indep_edges += 1
+                reasons.append(f"Season Pace {season_tot:.1f} vs {t_close:g} (+8)")
+            elif s_diff <= -s_th:
+                score -= 6
+                reasons.append(f"Season Pace Opposes ({season_tot:.1f}) (-6)")
+
+        # Pillar T4A: NFL/CFB Severe Outdoor Weather
+        if is_fb and w_info.get("severe"):
+            if not is_over:
+                score += 12
+                pillars += 1
+                indep_edges += 1
+                reasons.append("Severe Outdoor Weather Under (+12)")
+            else:
+                score -= 10
+                reasons.append("Severe Outdoor Weather (-10)")
+
+        # Pillar T4B: Dual Schedule Fatigue (NBA/NCAAM both teams tired legs -> Under)
+        if lbl in ("NBA", "NCAAM"):
+            a_tired = (a_name in b2b) or bool(dens.get(a_abbr))
+            h_tired = (h_name in b2b) or bool(dens.get(h_abbr))
+            if a_tired and h_tired and not is_over:
+                score += 7
+                pillars += 1
+                indep_edges += 1
+                reasons.append("Dual Fatigue Heavy Legs Under (+7)")
+
+        # Pillar T4C: NHL Goalie Duel (Both Elite SV%/GSAx -> Under; Both Leaky -> Over)
+        if lbl == "NHL":
+            g_a = pg.get(a_abbr)
+            g_h = pg.get(h_abbr)
+            sv_a = g_a[1] if isinstance(g_a, (tuple, list)) and len(g_a) >= 2 else (g_a.get("sv") if isinstance(g_a, dict) else None)
+            sv_h = g_h[1] if isinstance(g_h, (tuple, list)) and len(g_h) >= 2 else (g_h.get("sv") if isinstance(g_h, dict) else None)
+            gsax_a = mp_gsax.get(a_abbr)
+            gsax_h = mp_gsax.get(h_abbr)
+            comb_gsax = (gsax_a + gsax_h) if (gsax_a is not None and gsax_h is not None) else None
+            if (sv_a is not None and sv_h is not None and sv_a >= 0.915 and sv_h >= 0.915) or (comb_gsax is not None and comb_gsax >= 8.0):
+                if not is_over:
+                    score += 10
+                    pillars += 1
+                    indep_edges += 1
+                    reasons.append("Elite NHL Goalie Duel Under (+10)")
+                else:
+                    score -= 8
+                    reasons.append("Elite NHL Goalie Duel (-8)")
+            elif (sv_a is not None and sv_h is not None and sv_a <= 0.895 and sv_h <= 0.895) or (comb_gsax is not None and comb_gsax <= -8.0):
+                if is_over:
+                    score += 10
+                    pillars += 1
+                    indep_edges += 1
+                    reasons.append("Leaky NHL Goalie Matchup Over (+10)")
+                else:
+                    score -= 8
+                    reasons.append("Leaky NHL Goalie Matchup (-8)")
+
+        # Pillar T4D: Offensive Injury Suppression (QB out or both teams shorthanded -> Under)
+        a_outs = len((inj.get("outs") or {}).get(a_abbr) or [])
+        h_outs = len((inj.get("outs") or {}).get(h_abbr) or [])
+        qb_out_any = any("QB OUT/DOUBTFUL" in tg for tg in (inj.get("tags") or []))
+        if not is_over and (qb_out_any or (lbl in ("NBA", "NCAAM") and a_outs >= 2 and h_outs >= 2)):
+            score += 7
+            pillars += 1
+            indep_edges += 1
+            reasons.append("Key Offensive Injuries Under (+7)")
+
+        # Pillar T5: Odds Sweet-Spot & Confluence
+        if -130 <= s_odds <= 115:
+            score += 5
+            reasons.append(f"Total Odds Sweet-Spot ({s_odds:+d}) (+5)")
+        elif -155 <= s_odds < -130:
+            score += 2
+            reasons.append(f"Playable Odds ({s_odds:+d}) (+2)")
+
+        if pillars >= 3 and indep_edges >= 2:
+            score += 8
+            reasons.append(f"{pillars}-Pillar Total Confluence (+8)")
+        elif pillars >= 2 and indep_edges >= 2:
+            score += 4
+            reasons.append("2-Pillar Total Confluence (+4)")
+
+        # Guardrails: strictly require >= 2 independent signals to clear Tier 2 (>=78%)
+        if indep_edges < 2 and score > 75:
+            score = 75
+        if is_chased and score > 62:
+            score = 62
+
+        score = max(25, min(95, int(round(score))))
+        if score > best_score:
+            best_score = score
+            best_pick = f"{side_lbl} {t_close:g} ({s_odds:+d})"
+            best_reasons = reasons
+
+    return best_score, best_pick, best_reasons
+
+
 def fetch_espn_quant_matchups_and_props(return_marquee_meta=False):
     """
     100% Free Unlimited Quantitative Engine via ESPN API:
@@ -1487,9 +1694,11 @@ def fetch_espn_quant_matchups_and_props(return_marquee_meta=False):
             h_ml_close = a_ml_close = None
             h_sp_close = None
             h_sp_odds = a_sp_odds = None
-            t_close = t_under_odds = None
+            t_open = t_close = t_over_odds = t_under_odds = None
             h_bpi = a_bpi = None
             l5_parsed = {}
+            l5_totals = {}
+            parsed_goalies = {}
             injury_info = {}
             weather_info = {}
             net_diff_info = {}
@@ -1652,9 +1861,10 @@ def fetch_espn_quant_matchups_and_props(return_marquee_meta=False):
                                         f"[📊 BPI/FPI +EV (Sweet-Spot): {a_abbr} ML ({a_ml_close:+d}) | BPI Win: {a_bpi:.1f}% vs PowerNoVig: {mkt_a:.1f}% | EV: +{ev_a}%]"
                                     )
 
-                # Last-5-Games Form & Scoring Margin Extractor (Free inside ESPN summary!)
+                # Last-5-Games Form, Scoring Margin & Combined Total Pace Extractor (Free inside ESPN summary!)
                 l5_blocks = sum_data.get("lastFiveGames", [])
                 l5_parsed = {}
+                l5_totals = {}
                 for tb in l5_blocks:
                     t_info = tb.get("team", {})
                     t_abbr = t_info.get("abbreviation", "")
@@ -1665,6 +1875,7 @@ def fetch_espn_quant_matchups_and_props(return_marquee_meta=False):
                     w5 = 0
                     l5 = 0
                     margins = []
+                    comb_tots = []
                     for g5 in evts_5:
                         gr = str(g5.get("gameResult", "")).upper()
                         if gr == "W":
@@ -1674,6 +1885,8 @@ def fetch_espn_quant_matchups_and_props(return_marquee_meta=False):
                         try:
                             hs = int(g5.get("homeTeamScore", 0) or 0)
                             as_ = int(g5.get("awayTeamScore", 0) or 0)
+                            if (hs + as_) > 0:
+                                comb_tots.append(hs + as_)
                             if str(g5.get("homeTeamId", "")) == t_id:
                                 margins.append(hs - as_)
                             else:
@@ -1682,6 +1895,8 @@ def fetch_espn_quant_matchups_and_props(return_marquee_meta=False):
                             pass
                     avg_m = round(sum(margins) / len(margins), 1) if margins else 0.0
                     l5_parsed[t_abbr] = (w5, l5, avg_m)
+                    if comb_tots:
+                        l5_totals[t_abbr] = round(sum(comb_tots) / len(comb_tots), 1)
                 if len(l5_parsed) == 2 and a_abbr in l5_parsed and h_abbr in l5_parsed:
                     aw, al, am = l5_parsed[a_abbr]
                     hw, hl, hm = l5_parsed[h_abbr]
@@ -1832,6 +2047,34 @@ def fetch_espn_quant_matchups_and_props(return_marquee_meta=False):
             except Exception:
                 pass
 
+            # Deterministic Full-Game Totals (Over/Under) Confidence Meter
+            tot_score = 0
+            tot_pick = ""
+            tot_reasons = []
+            try:
+                tot_score, tot_pick, tot_reasons = _compute_total_confidence(
+                    label=label,
+                    a_abbr=a_abbr,
+                    h_abbr=h_abbr,
+                    t_open=t_open,
+                    t_close=t_close,
+                    t_over_odds=t_over_odds,
+                    t_under_odds=t_under_odds,
+                    l5_totals=l5_totals,
+                    net_diff_info=net_diff_info,
+                    weather_info=weather_info,
+                    density_info=density_info,
+                    b2b_teams=b2b_teams,
+                    a_name=a_name,
+                    h_name=h_name,
+                    parsed_goalies=parsed_goalies,
+                    moneypuck_info=moneypuck_info,
+                    injury_info=injury_info,
+                    tags=tags,
+                )
+            except Exception:
+                tot_score, tot_pick, tot_reasons = 0, "", []
+
             if is_marquee:
                 tags.insert(0, f"[MARQUEE: {mq_reason}]")
                 mq_key = f"{label}:{matchup}"
@@ -1879,6 +2122,14 @@ def fetch_espn_quant_matchups_and_props(return_marquee_meta=False):
                                 "market": "Full Game",
                                 "reasons": fg_reasons,
                             })
+
+                if tot_score >= 78 and tot_pick:
+                    mq_entry["candidates"].append({
+                        "score": tot_score,
+                        "pick": tot_pick,
+                        "market": "Game Total",
+                        "reasons": ", ".join(tot_reasons),
+                    })
 
                 # Severe Outdoor Weather + Non-Chased UNDER Candidate for Marquee NFL/CFB
                 if (
@@ -1928,12 +2179,18 @@ def fetch_espn_quant_matchups_and_props(return_marquee_meta=False):
                     + ((" -> " + " ".join(tags)) if tags else "")
                 )
 
-            # 3. Scan ESPN Core API Player Props for Significant Line/Juice Steam Moves (NBA, NHL, and Marquee NFL)
-            if (label in ("NBA", "NHL") or (label == "NFL" and is_marquee)) and ev_id:
+            if tot_score >= 78 and tot_pick:
+                ts_val, ts_bar, ts_tier = _format_confidence_meter(tot_score)
+                quant_games.append(
+                    f"- [{label} TOTAL QUANT] {slot_tag} ({time_est_str}) {matchup} {rec_str} -> {' | '.join(odds_summary)} -> "
+                    f"[CONFIDENCE METER: {ts_val}% | {ts_bar} | {ts_tier} -> Top Play: {tot_pick} ({', '.join(tot_reasons)})]"
+                )
+
+            # 3. Scan ESPN Core API Player Props + Free L10 Game-Log Quant Model (NBA, NHL, and NFL)
+            if label in ("NBA", "NHL", "NFL") and ev_id:
                 try:
-                    pb_url = f"https://sports.core.api.espn.com/v2/sports/{sport}/leagues/{league}/events/{ev_id}/competitions/{ev_id}/odds/100/propBets?lang=en&region=us&limit=120"
+                    pb_url = f"https://sports.core.api.espn.com/v2/sports/{sport}/leagues/{league}/events/{ev_id}/competitions/{ev_id}/odds/100/propBets?lang=en&region=us&limit=150"
                     pb_items = requests.get(pb_url, timeout=10).json().get("items", [])
-                    steamed_candidates = []
                     allowed_espn_props = {
                         "Total Points",
                         "Total Rebounds",
@@ -1947,6 +2204,10 @@ def fetch_espn_quant_matchups_and_props(return_marquee_meta=False):
                         "Total Receptions",
                         "Total Passing Touchdowns",
                     }
+                    a_tid = str((away.get("team") or {}).get("id", ""))
+                    h_tid = str((home.get("team") or {}).get("id", ""))
+                    raw_cands = []
+                    seen_prop_keys = set()
                     for item in pb_items:
                         prop_name = item.get("type", {}).get("name", "")
                         if prop_name not in allowed_espn_props:
@@ -1956,77 +2217,128 @@ def fetch_espn_quant_matchups_and_props(return_marquee_meta=False):
                         cur_odds = _safe_int_odds(item.get("odds", {}).get("american", {}).get("value"))
                         open_odds = _safe_int_odds(item.get("odds", {}).get("american", {}).get("open"))
                         ath_ref = item.get("athlete", {}).get("$ref", "")
-                        if cur_line is None or cur_odds is None or cur_odds < -155 or not ath_ref:
+                        if cur_line is None or cur_odds is None or cur_odds < -150 or cur_odds > 120 or not ath_ref:
                             continue
-
-                        # Only flag JUICE-ONLY steam where the target number did NOT jump a full point (prevents chasing inflated numbers like 4.5 -> 5.5!)
+                        m_aid = re.search(r"/athletes/(\d+)", ath_ref)
+                        ath_id = m_aid.group(1) if m_aid else ""
+                        if not ath_id:
+                            continue
                         line_delta = (cur_line - open_line) if open_line is not None else 0.0
+                        if line_delta != 0.0:
+                            continue
                         imp_shift = (
                             (american_to_implied(cur_odds) - american_to_implied(open_odds)) * 100.0
                             if open_odds is not None
                             else 0.0
                         )
-                        if line_delta == 0.0 and imp_shift >= 4.0 and -150 <= cur_odds <= 115:
-                            steamed_candidates.append(
-                                (imp_shift, ath_ref, prop_name, open_line, cur_line, open_odds, cur_odds)
-                            )
+                        pk_key = (ath_id, prop_name)
+                        if pk_key in seen_prop_keys:
+                            continue
+                        seen_prop_keys.add(pk_key)
+                        # Prioritize steamed props first, plus top main-market balanced props for L10 & usage scanning
+                        prio = (100.0 + imp_shift) if imp_shift >= 4.0 else (20.0 - abs(cur_odds + 110) / 10.0)
+                        raw_cands.append(
+                            (prio, max(0.0, imp_shift), ath_id, ath_ref, prop_name, open_line, cur_line, open_odds, cur_odds)
+                        )
 
-                    steamed_candidates.sort(key=lambda x: x[0], reverse=True)
-                    for imp_s, ath_ref, prop_name, open_line, cur_line, open_odds, cur_odds in steamed_candidates[:4]:
-                        if ath_ref not in athlete_cache:
+                    raw_cands.sort(key=lambda x: x[0], reverse=True)
+                    top_cands = raw_cands[:10]
+                    if top_cands:
+                        gamelogs_map = quant_signals.prefetch_espn_player_gamelogs(
+                            sport, league, [c[2] for c in top_cands], max_workers=6
+                        )
+                    else:
+                        gamelogs_map = {}
+
+                    scored_props = []
+                    for _prio, imp_s, ath_id, ath_ref, prop_name, open_line, cur_line, open_odds, cur_odds in top_cands:
+                        cached_ath = athlete_cache.get(ath_ref)
+                        if isinstance(cached_ath, tuple):
+                            p_name, p_team_abbr = cached_ath
+                        else:
+                            p_name = "Player"
+                            p_team_abbr = ""
                             try:
                                 ath_info = requests.get(ath_ref.replace("http://", "https://"), timeout=6).json()
-                                athlete_cache[ath_ref] = ath_info.get("displayName", "Player")
+                                p_name = ath_info.get("displayName", "Player")
+                                t_ref = str((ath_info.get("team") or {}).get("$ref", ""))
+                                m_tid = re.search(r"/teams/(\d+)", t_ref)
+                                tid_s = m_tid.group(1) if m_tid else ""
+                                if tid_s and tid_s == a_tid:
+                                    p_team_abbr = a_abbr
+                                elif tid_s and tid_s == h_tid:
+                                    p_team_abbr = h_abbr
                             except Exception:
-                                athlete_cache[ath_ref] = "Player"
-                        p_name = athlete_cache[ath_ref]
+                                pass
+                            athlete_cache[ath_ref] = (p_name, p_team_abbr)
                         if p_name == "Player":
                             continue
-                        if open_line is not None and cur_line != open_line:
-                            dir_side = "Over" if cur_line > open_line else "Under"
+
+                        gl_stats = quant_signals.extract_prop_l10_stats(gamelogs_map.get(ath_id), prop_name)
+                        # Evaluate steamed direction (or both Over/Under on non-steamed main lines to find strongest L10 side)
+                        if imp_s >= 4.0:
+                            dir_opts = ["Over" if cur_odds < (open_odds or cur_odds) else "Under"]
                         else:
-                            dir_side = "Over" if cur_odds < (open_odds or cur_odds) else "Under"
-                        p_score, p_reasons = _score_market_candidate_confidence(
-                            ev_pct=0.0,
-                            has_line_edge=False,
-                            stale_book_count=0,
-                            is_pinnacle=False,
-                            n_sharp_books=1,
-                            hr_price=cur_odds,
-                            steam_shift=imp_s,
-                        )
-                        if p_score <= 0:
-                            continue
-                        if (
-                            label == "NFL"
-                            and weather_info.get("severe")
-                            and prop_name in ("Total Passing Yards", "Total Passing Touchdowns")
-                        ):
-                            if dir_side == "Over":
-                                p_score = max(25, p_score - 8)
-                                p_reasons.append("Severe Weather Wind/Precip (-8)")
-                            elif dir_side == "Under":
-                                p_score = min(96, p_score + 6)
-                                p_reasons.append("Severe Weather Wind/Precip (+6)")
-                        # Quarantine unmodeled single-book retail prop steam below the 78% Tier 1/2 gate
-                        if p_score > 75:
-                            p_score = 75
-                            p_reasons.append("Single-Book Prop Cap (<=75%)")
+                            dir_opts = ["Over", "Under"]
+
+                        best_p_sc = 0
+                        best_p_res = []
+                        best_p_dir = "Over"
+                        best_p_ver = False
+                        for d_opt in dir_opts:
+                            sc_i, rs_i, ver_i = quant_signals.score_quant_player_prop(
+                                label=label,
+                                prop_name=prop_name,
+                                dir_side=d_opt,
+                                cur_line=cur_line,
+                                cur_odds=cur_odds,
+                                imp_shift=imp_s if (imp_s >= 4.0) else 0.0,
+                                gamelog_stats=gl_stats,
+                                player_name=p_name,
+                                team_abbr=p_team_abbr,
+                                injury_info=injury_info,
+                                weather_info=weather_info,
+                            )
+                            if sc_i > best_p_sc:
+                                best_p_sc = sc_i
+                                best_p_res = rs_i
+                                best_p_dir = d_opt
+                                best_p_ver = ver_i
+
+                        if best_p_sc >= 78 and best_p_ver:
+                            scored_props.append((best_p_sc, True, p_name, prop_name, best_p_dir, open_line, cur_line, open_odds, cur_odds, best_p_res))
+                        elif imp_s >= 4.0 and best_p_sc >= 65:
+                            scored_props.append((best_p_sc, False, p_name, prop_name, best_p_dir, open_line, cur_line, open_odds, cur_odds, best_p_res))
+
+                    scored_props.sort(key=lambda x: (1 if x[1] else 0, x[0]), reverse=True)
+                    ver_emitted = 0
+                    watch_emitted = 0
+                    for p_score, is_ver, p_name, prop_name, dir_side, open_line, cur_line, open_odds, cur_odds, p_reasons in scored_props:
+                        if is_ver:
+                            if ver_emitted >= 2:
+                                continue
+                            ver_emitted += 1
+                        else:
+                            if watch_emitted >= 2:
+                                continue
+                            watch_emitted += 1
                         ps_val, ps_bar, ps_tier = _format_confidence_meter(p_score)
+                        clean_pn = prop_name.replace("Total ", "")
+                        ver_tag = "[QUANT PROP VERIFIED] " if is_ver else ""
+                        open_txt = f"[Open {open_line} ({open_odds:+d}) -> Now {cur_line} ({cur_odds:+d})] " if open_odds is not None else ""
                         quant_props.append(
-                            f"- [{label} PROP STEAM] {slot_tag} ({time_est_str}) {p_name} ({a_abbr} @ {h_abbr}) {prop_name} {dir_side} {cur_line} ({cur_odds:+d}) "
-                            f"[Steamed from Open {open_line} ({open_odds:+d}) -> Now {cur_line} ({cur_odds:+d})] "
-                            f"[CONFIDENCE METER: {ps_val}% | {ps_bar} | {ps_tier}]"
+                            f"- [{label} PROP STEAM] {slot_tag} ({time_est_str}) {p_name} ({matchup}) {clean_pn} {dir_side} {cur_line:g} ({cur_odds:+d}) "
+                            f"{ver_tag}{open_txt}"
+                            f"[CONFIDENCE METER: {ps_val}% | {ps_bar} | {ps_tier} -> Top Play: {p_name} {dir_side} {cur_line:g} {clean_pn} ({cur_odds:+d}) ({', '.join(p_reasons)})]"
                         )
-                        if is_marquee:
+                        if is_marquee and is_ver:
                             mq_key = f"{label}:{matchup}"
                             if mq_key in marquee_meta:
-                                clean_pn = prop_name.replace("Total ", "")
                                 marquee_meta[mq_key]["candidates"].append({
                                     "score": ps_val,
-                                    "pick": f"{p_name} {dir_side} {cur_line} {clean_pn} ({cur_odds:+d})",
-                                    "market": "Player Prop Steam",
-                                    "reasons": ", ".join(p_reasons) + f", Open {open_line} ({open_odds:+d}) -> {cur_line} ({cur_odds:+d})",
+                                    "pick": f"{p_name} {dir_side} {cur_line:g} {clean_pn} ({cur_odds:+d})",
+                                    "market": "Quant Player Prop",
+                                    "reasons": ", ".join(p_reasons),
                                 })
                 except Exception:
                     pass
