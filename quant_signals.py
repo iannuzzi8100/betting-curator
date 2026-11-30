@@ -989,9 +989,14 @@ def extract_prop_l10_stats(gamelog_json, prop_name):
     if not recipe:
         return None
 
-    # Walk seasonTypes -> categories -> events (most recent first in ESPN gamelog)
-    vals = []
+    # Collect all regular-season/postseason events (skipping preseason), sorted newest-first via events[id].gameDate
+    ev_meta = gamelog_json.get("events") if isinstance(gamelog_json.get("events"), dict) else {}
+    dated_vals = []
+    seen_eids = set()
     for stype in (gamelog_json.get("seasonTypes") or []):
+        st_name = str(stype.get("displayName") or stype.get("name") or "").lower()
+        if "preseason" in st_name:
+            continue
         for cat in (stype.get("categories") or []):
             for ev in (cat.get("events") or []):
                 st_arr = ev.get("stats") or []
@@ -1003,16 +1008,20 @@ def extract_prop_l10_stats(gamelog_json, prop_name):
                 nums = [_parse_stat_num(st_arr[ix]) for ix in idxs]
                 if any(v is None for v in nums):
                     continue
-                vals.append(sum(nums) if mode == "sum" else nums[0])
-                if len(vals) >= 10:
-                    break
-            if len(vals) >= 10:
-                break
-        if len(vals) >= 10:
-            break
+                eid = str(ev.get("eventId") or "")
+                if eid and eid in seen_eids:
+                    continue
+                if eid:
+                    seen_eids.add(eid)
+                g_date = str((ev_meta.get(eid) or {}).get("gameDate") or "")
+                val = sum(nums) if mode == "sum" else nums[0]
+                dated_vals.append((g_date, len(dated_vals), val))
 
-    if not vals:
+    if not dated_vals:
         return None
+    if any(d[0] for d in dated_vals):
+        dated_vals.sort(key=lambda x: x[0], reverse=True)
+    vals = [x[2] for x in dated_vals[:10]]
     l5 = vals[:5]
     return {
         "n": len(vals),

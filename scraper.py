@@ -1751,6 +1751,8 @@ def fetch_espn_quant_matchups_and_props(return_marquee_meta=False):
                 # Total close vs open (include Over/Under juice for European soccer totals like o2.5 / u2.5)
                 tot = od.get("total", {})
                 t_close = _safe_float_line(tot.get("over", {}).get("close", {}).get("line"))
+                if t_close is None and ou not in ("", None):
+                    t_close = _safe_float_line(ou)
                 t_open = _safe_float_line(tot.get("over", {}).get("open", {}).get("line"))
                 t_over_odds = _safe_int_odds(tot.get("over", {}).get("close", {}).get("odds"))
                 t_under_odds = _safe_int_odds(tot.get("under", {}).get("close", {}).get("odds"))
@@ -2189,8 +2191,17 @@ def fetch_espn_quant_matchups_and_props(return_marquee_meta=False):
             # 3. Scan ESPN Core API Player Props + Free L10 Game-Log Quant Model (NBA, NHL, and NFL)
             if label in ("NBA", "NHL", "NFL") and ev_id:
                 try:
-                    pb_url = f"https://sports.core.api.espn.com/v2/sports/{sport}/leagues/{league}/events/{ev_id}/competitions/{ev_id}/odds/100/propBets?lang=en&region=us&limit=150"
-                    pb_items = requests.get(pb_url, timeout=10).json().get("items", [])
+                    pb_items = []
+                    for prov_id in (58, 100, 38):
+                        pb_url = f"https://sports.core.api.espn.com/v2/sports/{sport}/leagues/{league}/events/{ev_id}/competitions/{ev_id}/odds/{prov_id}/propBets?lang=en&region=us&limit=150"
+                        try:
+                            r_pb = requests.get(pb_url, timeout=8)
+                            if r_pb.status_code == 200:
+                                pb_items = r_pb.json().get("items", []) or []
+                                if pb_items:
+                                    break
+                        except Exception:
+                            continue
                     allowed_espn_props = {
                         "Total Points",
                         "Total Rebounds",
@@ -2214,8 +2225,14 @@ def fetch_espn_quant_matchups_and_props(return_marquee_meta=False):
                             continue
                         cur_line = _safe_float_line(item.get("current", {}).get("target", {}).get("value"))
                         open_line = _safe_float_line(item.get("open", {}).get("target", {}).get("value"))
-                        cur_odds = _safe_int_odds(item.get("odds", {}).get("american", {}).get("value"))
-                        open_odds = _safe_int_odds(item.get("odds", {}).get("american", {}).get("open"))
+                        cur_odds = _safe_int_odds(
+                            item.get("odds", {}).get("american", {}).get("value")
+                            or item.get("current", {}).get("over", {}).get("american")
+                        )
+                        open_odds = _safe_int_odds(
+                            item.get("odds", {}).get("american", {}).get("open")
+                            or item.get("open", {}).get("over", {}).get("american")
+                        )
                         ath_ref = item.get("athlete", {}).get("$ref", "")
                         if cur_line is None or cur_odds is None or cur_odds < -150 or cur_odds > 120 or not ath_ref:
                             continue
@@ -2224,7 +2241,7 @@ def fetch_espn_quant_matchups_and_props(return_marquee_meta=False):
                         if not ath_id:
                             continue
                         line_delta = (cur_line - open_line) if open_line is not None else 0.0
-                        if line_delta != 0.0:
+                        if abs(line_delta) > 0.5:
                             continue
                         imp_shift = (
                             (american_to_implied(cur_odds) - american_to_implied(open_odds)) * 100.0
