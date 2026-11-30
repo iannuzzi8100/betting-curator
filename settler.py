@@ -202,6 +202,7 @@ def fetch_final_scores(target_dates, pending_bets=None):
     needed_leagues = set()
     prop_leagues = set()
     has_unscoped_sport = False
+    total_leagues = set()
     for b in (pending_bets or []):
         sp_c = _canonical_sport(b.get("sport", ""))
         b_txt = f"{b.get('selections', '')} {b.get('notes', '')}".lower()
@@ -211,14 +212,19 @@ def fetch_final_scores(target_dates, pending_bets=None):
                 b_txt,
             )
         )
+        is_total = bool(re.search(r"\b(?:over|under)\s+\d+(?:\.\d+)?\b", b_txt))
         if not sp_c or sp_c in ("MULTI-SPORT", "SOCCER", "OTHER"):
             has_unscoped_sport = True
             if is_prop:
                 prop_leagues.update(("NHL", "NBA", "NFL"))
+            if is_total:
+                total_leagues.update(ESPN_LEAGUES.keys())
         else:
             needed_leagues.add(sp_c)
             if is_prop:
                 prop_leagues.add(sp_c)
+            if is_total:
+                total_leagues.add(sp_c)
 
     for league_name, league_info in ESPN_LEAGUES.items():
         if pending_bets and not has_unscoped_sport and league_name not in needed_leagues:
@@ -298,10 +304,29 @@ def fetch_final_scores(target_dates, pending_bets=None):
                             for abbr in (home_abbr, away_abbr)
                         )
                     )
-                    # Keep completed NHL/NBA/NFL games when there is a prop bet in that league (player props may omit team name)
-                    is_relevant = team_matched or (is_completed and league_name in ("NHL", "NBA", "NFL") and league_name in prop_leagues)
+                    # Keep completed games when a prop or teamless game-total bet exists in that league
+                    is_relevant = (
+                        team_matched
+                        or (is_completed and league_name in total_leagues)
+                        or (is_completed and league_name in ("NHL", "NBA", "NFL") and league_name in prop_leagues)
+                    )
                     if not is_relevant:
                         continue
+
+                # Parse exact EST kickoff date & time so back-to-back MTE games and teamless totals match cleanly
+                game_date_est = d
+                start_time_est = ""
+                start_minutes_est = None
+                raw_ev_dt = event.get("date") or comps[0].get("date") or ""
+                if raw_ev_dt:
+                    try:
+                        dt_utc = datetime.fromisoformat(str(raw_ev_dt).replace("Z", "+00:00"))
+                        dt_est = dt_utc.astimezone(timezone(timedelta(hours=-5)))
+                        game_date_est = dt_est.strftime("%Y%m%d")
+                        start_time_est = dt_est.strftime("%I:%M %p EST").lstrip("0")
+                        start_minutes_est = dt_est.hour * 60 + dt_est.minute
+                    except Exception:
+                        pass
 
                 closing_odds = {}
                 odds_arr = comps[0].get("odds") or []
@@ -320,6 +345,9 @@ def fetch_final_scores(target_dates, pending_bets=None):
                 game_record = {
                     "league": league_name,
                     "date": d,
+                    "game_date_est": game_date_est,
+                    "start_time_est": start_time_est,
+                    "start_minutes_est": start_minutes_est,
                     "matchup": f"{away_name} @ {home_name}",
                     "away_team": away_name,
                     "away_short": away_short,
@@ -401,15 +429,54 @@ def _grade_straight_bet_deterministic(bet, final_games):
                     sc = max(sc, 50 + len(sn))
         return sc
 
+    bet_date_clean = str(bet.get("date", "") or "").replace("-", "").strip()
+    bet_next_date = ""
+    if len(bet_date_clean) == 8 and bet_date_clean.isdigit():
+        try:
+            bet_next_date = (datetime.strptime(bet_date_clean, "%Y%m%d") + timedelta(days=1)).strftime("%Y%m%d")
+        except Exception:
+            bet_next_date = ""
+
+    def _parse_sel_time_minutes(txt):
+        m_tm = re.search(r"(\d{1,2}):(\d{2})\s*(AM|PM)", str(txt or ""), flags=re.I)
+        if not m_tm:
+            return None
+        hr = int(m_tm.group(1))
+        mn = int(m_tm.group(2))
+        ap = m_tm.group(3).upper()
+        if ap == "PM" and hr != 12:
+            hr += 12
+        elif ap == "AM" and hr == 12:
+            hr = 0
+        return hr * 60 + mn
+
+    sel_time_min = _parse_sel_time_minutes(sel)
     matched_game = None
     picked_side = None
     best_total_score = 0
+    date_scoped_games = []
     for g in final_games:
         if not g.get("completed"):
             continue
         g_league = _canonical_sport(g.get("league", ""))
         if sp and sp != "MULTI-SPORT" and g_league and g_league != sp:
             continue
+        g_est_date = str(g.get("game_date_est") or g.get("date") or "").replace("-", "").strip()
+        if len(bet_date_clean) == 8 and len(g_est_date) == 8:
+            # Never match a game played BEFORE the bet's date (prevents back-to-back MTE tournament collisions)
+            if g_est_date < bet_date_clean:
+                continue
+            if bet_next_date and g_est_date > bet_next_date:
+                continue
+        date_scoped_games.append((g, g_est_date))
+
+        # Exact EST calendar date bonus (+500) so today's game always beats a next-day game
+        date_bonus = 500 if (len(bet_date_clean) == 8 and g_est_date == bet_date_clean) else 0
+        time_bonus = 0
+        if sel_time_min is not None and g.get("start_minutes_est") is not None:
+            if abs(int(g["start_minutes_est"]) - sel_time_min) <= 15:
+                time_bonus = 200
+
         h_name = str(g.get("home_team", ""))
         a_name = str(g.get("away_team", ""))
         h_short = str(g.get("home_short", ""))
@@ -422,7 +489,7 @@ def _grade_straight_bet_deterministic(bet, final_games):
             h_sc_full = _alias_score(full_sel_l, h_name, h_short)
             a_sc_full = _alias_score(full_sel_l, a_name, a_short)
             if h_sc_full > 0 and a_sc_full > 0 and re.search(r"\b(over|under)\s+\d+(?:\.\d+)?\b", sel_clean, flags=re.I):
-                tot_sc = h_sc_full + a_sc_full
+                tot_sc = h_sc_full + a_sc_full + date_bonus + time_bonus
                 if tot_sc > best_total_score:
                     best_total_score = tot_sc
                     matched_game = g
@@ -433,7 +500,7 @@ def _grade_straight_bet_deterministic(bet, final_games):
         opp_bonus = _alias_score(full_sel_l, a_name, a_short) if h_sc_pick >= a_sc_pick else _alias_score(full_sel_l, h_name, h_short)
         if has_explicit_matchup and opp_bonus == 0:
             continue
-        total_score = max(h_sc_pick, a_sc_pick) + opp_bonus
+        total_score = max(h_sc_pick, a_sc_pick) + opp_bonus + date_bonus + time_bonus
         if total_score > best_total_score:
             best_total_score = total_score
             matched_game = g
@@ -443,6 +510,24 @@ def _grade_straight_bet_deterministic(bet, final_games):
                 picked_side = "away"
             else:
                 picked_side = None
+
+    # Exact kickoff-time fallback for bare Game Totals logged without team names (e.g. "Under 38.5 (8:20 PM EST)")
+    if (
+        not matched_game
+        and sel_time_min is not None
+        and re.match(r"^(?:over|under)\s+\d+(?:\.\d+)?\b", sel_clean, flags=re.I)
+    ):
+        exact_time_hits = [
+            g for g, g_est_date in date_scoped_games
+            if (not bet_date_clean or g_est_date == bet_date_clean)
+            and g.get("start_minutes_est") is not None
+            and abs(int(g["start_minutes_est"]) - sel_time_min) <= 15
+        ]
+        # Deduplicate by matchup in case the same event was fetched across 2 ESPN date endpoints
+        uniq_hits = {g.get("matchup"): g for g in exact_time_hits}
+        if len(uniq_hits) == 1:
+            matched_game = next(iter(uniq_hits.values()))
+            picked_side = None
 
     if not matched_game:
         return None
@@ -732,6 +817,7 @@ GRADING RULES:
 7. For moneylines (e.g., "Toledo ML", "Tennessee TO WIN"), verify the selected team's score is strictly greater than the opponent's score. For Soccer/EPL/UCL 3-way moneylines (team to win), a draw is "Lost" (not Push).
 8. For point spreads (e.g., "Middle Tennessee -7.5", "Kentucky +4.5", "Oregon State -7.0"), compute (selected_team_score + spread) vs opponent_score: > opponent is "Won", < opponent is "Lost", exact equality is "Push".
 9. For player props (e.g., "Over 0.5 Points", "Under 0.5 Points", "Over 1.5 Shots", "Over 22.5 Points"), check the player's entry in "player_boxscore" on the completed game (NHL: PTS = G + A, Shots = SOG; NBA/NCAAM: PTS, REB, AST, PRA). If the game is completed and the player is in "player_boxscore", grade strictly against the prop line.
+10. STRICT DATE & KICKOFF GUARDRAIL: NEVER grade a bet against a game whose "game_date_est" is earlier than the bet's "date", and NEVER guess a different game's kickoff time for a total bet without team names (if the exact kickoff time "start_time_est" does not uniquely match a completed game on that date, keep the bet "Pending").
 
 TAGGING RULES:
 - If result is "Won", select the single best matching "WIN: ..." tag from ALLOWED_EDGE_TAGS based on the bet's notes and structure.
