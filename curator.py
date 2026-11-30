@@ -220,23 +220,27 @@ def read_tracker_context(gc):
     return summary_block, recent_bets, rules_text, audit_text, ledger_meta
 
 
-def _get_gemini_flash_models(client, max_models=4):
+def _get_gemini_flash_models(client, max_models=6):
     """
     Fast, resilient Gemini Flash model selector:
-    Discovers live generateContent Flash models (including 2.5 & newer 3.x),
-    prioritizes proven fast models first, and caps attempts to avoid multi-minute hangs.
+    Discovers live generateContent Flash models (prioritizing active 3.x Flash models ahead of deprecated 2.5),
+    and caps attempts to avoid multi-minute hangs.
     """
     preferred = [
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
+        "gemini-3.6-flash",
+        "gemini-3.7-flash",
+        "gemini-3.5-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
         "gemini-3-flash-preview",
         "gemini-3.0-flash",
+        "gemini-flash-latest",
         "gemini-2.0-flash",
     ]
     skip_kw = (
         "embedding", "image", "audio", "tts", "pro", "thinking",
         "deep-research", "robotics", "computer-use", "veo", "imagen",
-        "learnlm", "1.5", "1.0",
+        "learnlm", "1.5", "1.0", "2.5",
     )
     try:
         live = [
