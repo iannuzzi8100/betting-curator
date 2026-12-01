@@ -21,14 +21,61 @@ const TRACKER_SHEET_NAME = "Challenge Tracker ($100-$1k)";
 const FEED_SHEET_NAME = "Curator Feed";
 const TIMEZONE = "America/New_York";
 const GEMINI_MODELS = [
+  "gemini-3.6-flash",
+  "gemini-3.5-flash",
   "gemini-3.5-flash-lite",
   "gemini-3.1-flash-lite",
-  "gemini-3.6-flash",
-  "gemini-3.7-flash",
-  "gemini-3.8-flash",
-  "gemini-3.5-flash",
-  "gemini-2.5-flash",
+  "gemini-3-flash-preview",
+  "gemini-flash-latest",
+  "gemini-2.0-flash",
 ];
+
+function getLiveGeminiModels_(apiKey) {
+  try {
+    const cache = (typeof CacheService !== "undefined" && CacheService.getScriptCache) ? CacheService.getScriptCache() : null;
+    if (cache) {
+      const cached = cache.get("gemini_live_flash_models_v1");
+      if (cached) {
+        const arr = JSON.parse(cached);
+        if (Array.isArray(arr) && arr.length > 0) return arr;
+      }
+    }
+    if (apiKey && typeof UrlFetchApp !== "undefined") {
+      const url = "https://generativelanguage.googleapis.com/v1beta/models?key=" + encodeURIComponent(apiKey);
+      const resp = UrlFetchApp.fetch(url, { method: "get", muteHttpExceptions: true });
+      if (resp.getResponseCode() === 200) {
+        const data = JSON.parse(resp.getContentText() || "{}");
+        const skipRe = /embedding|image|audio|tts|pro|thinking|deep-research|robotics|computer-use|veo|imagen|learnlm|live|native-audio|gemma|1\.0|1\.5/i;
+        const models = (data.models || [])
+          .filter(m => {
+            const methods = m.supportedGenerationMethods || [];
+            const nm = String(m.name || "").replace(/^models\//, "");
+            return methods.indexOf("generateContent") !== -1 && /gemini/i.test(nm) && /flash/i.test(nm) && !skipRe.test(nm);
+          })
+          .map(m => String(m.name || "").replace(/^models\//, ""));
+
+        const rankKey = (nm) => {
+          const low = nm.toLowerCase();
+          const vm = low.match(/gemini-(\d+)(?:\.(\d+))?/);
+          const maj = vm ? parseInt(vm[1], 10) : (/latest/.test(low) ? 3 : 0);
+          const mnr = (vm && vm[2] != null) ? parseInt(vm[2], 10) : 0;
+          const stab = /-exp|experimental/.test(low) ? 0 : (/-preview/.test(low) ? 1 : (/-latest/.test(low) ? 2 : 3));
+          const notLite = /lite/.test(low) ? 0 : 1;
+          return maj * 10000 + mnr * 100 + stab * 10 + notLite;
+        };
+        models.sort((a, b) => rankKey(b) - rankKey(a));
+        const top = models.slice(0, 6);
+        if (top.length > 0) {
+          if (cache) cache.put("gemini_live_flash_models_v1", JSON.stringify(top), 21600);
+          return top;
+        }
+      }
+    }
+  } catch (_e) {
+    // Fall back gracefully to GEMINI_MODELS
+  }
+  return GEMINI_MODELS;
+}
 
 // Non-challenge personal tickets to always ignore if they appear in screenshots
 const IGNORED_TICKET_IDS = [
@@ -1518,8 +1565,9 @@ function parseWithGemini_(textMsg, imageBase64, mimeType, pendingRows, recentRow
     parts.push({ inline_data: { mime_type: mimeType || "image/jpeg", data: imageBase64 } });
   }
 
-  for (let i = 0; i < GEMINI_MODELS.length; i++) {
-    const model = GEMINI_MODELS[i];
+  const liveModels = getLiveGeminiModels_(apiKey);
+  for (let i = 0; i < liveModels.length; i++) {
+    const model = liveModels[i];
     try {
       const url = "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent?key=" + encodeURIComponent(apiKey);
       const resp = UrlFetchApp.fetch(url, {
@@ -2394,8 +2442,9 @@ function gradePendingBetsWithGemini_(pendingBets, completedGames) {
       "Respond ONLY with JSON: {\"settlements\": [{\"row_index\": 17, \"bet_id\": \"BET-052\", \"result\": \"Won|Lost|Push|Pending\", \"edge_tag\": \"...\", \"verification_note\": \"Short score proof\"}]}",
     ].join("\n");
 
-    for (let i = 0; i < GEMINI_MODELS.length; i++) {
-      const model = GEMINI_MODELS[i];
+    const liveModels = getLiveGeminiModels_(apiKey);
+    for (let i = 0; i < liveModels.length; i++) {
+      const model = liveModels[i];
       try {
         const url = "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent?key=" + encodeURIComponent(apiKey);
         const resp = UrlFetchApp.fetch(url, {

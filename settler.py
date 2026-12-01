@@ -10,6 +10,7 @@ from dotenv import load_dotenv
 from google.oauth2.service_account import Credentials
 from google import genai
 from google.genai import types, errors
+import gemini_models
 
 load_dotenv()
 
@@ -847,15 +848,7 @@ Respond ONLY with valid JSON matching this exact schema:
 }}
 """
 
-    models_to_try = [
-        "gemini-3.6-flash",
-        "gemini-3.7-flash",
-        "gemini-3.5-flash-lite",
-        "gemini-3.1-flash-lite",
-        "gemini-3.8-flash",
-        "gemini-3.5-flash",
-        "gemini-2.5-flash",
-    ]
+    models_to_try = gemini_models.get_flash_models(client=client, max_models=6)
 
     response = None
     for attempt, model_name in enumerate(models_to_try, start=1):
