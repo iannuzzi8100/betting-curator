@@ -52,7 +52,7 @@ def _probe_model(client, model_id):
         resp = client.models.generate_content(
             model=model_id,
             contents="Reply with OK",
-            config=types.GenerateContentConfig(max_output_tokens=8, temperature=0.0),
+            config=types.GenerateContentConfig(max_output_tokens=64, temperature=0.0),
         )
         if resp and (resp.text or "").strip():
             return True, "OK"
