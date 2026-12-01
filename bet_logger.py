@@ -9,6 +9,7 @@ from dotenv import load_dotenv
 from google.oauth2.service_account import Credentials
 from google import genai
 from google.genai import types
+import gemini_models
 
 load_dotenv()
 
@@ -181,15 +182,7 @@ Respond ONLY with valid JSON matching this exact schema:
     if image_bytes:
         contents.append(types.Part.from_bytes(data=image_bytes, mime_type=image_mime_type or "image/jpeg"))
 
-    for model_id in [
-        "gemini-3.5-flash-lite",
-        "gemini-3.1-flash-lite",
-        "gemini-3.6-flash",
-        "gemini-3.7-flash",
-        "gemini-3.8-flash",
-        "gemini-3.5-flash",
-        "gemini-2.5-flash",
-    ]:
+    for model_id in gemini_models.get_flash_models(client=client, max_models=6, prefer_lite=True):
         try:
             resp = client.models.generate_content(
                 model=model_id,

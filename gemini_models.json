@@ -1,0 +1,16 @@
+{
+  "updated_at": "pending-first-live-probe",
+  "primary_model": "gemini-3-flash-preview",
+  "verified_flash_models": [
+    "gemini-3-flash-preview",
+    "gemini-flash-latest"
+  ],
+  "all_discovered_flash_models": [
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemini-3.1-flash-lite",
+    "gemini-3-flash-preview",
+    "gemini-flash-latest"
+  ],
+  "probe_results": {}
+}

@@ -11,6 +11,7 @@ from google.oauth2.service_account import Credentials
 from googleapiclient.discovery import build
 from google import genai
 from google.genai import types
+import gemini_models
 
 load_dotenv()
 
@@ -221,48 +222,8 @@ def read_tracker_context(gc):
 
 
 def _get_gemini_flash_models(client, max_models=6):
-    """
-    Fast, resilient Gemini Flash model selector:
-    Discovers live generateContent Flash models (prioritizing active 3.x Flash models ahead of deprecated 2.5),
-    and caps attempts to avoid multi-minute hangs.
-    """
-    preferred = [
-        "gemini-3.6-flash",
-        "gemini-3.7-flash",
-        "gemini-3.5-flash",
-        "gemini-3.5-flash-lite",
-        "gemini-3.1-flash-lite",
-        "gemini-3-flash-preview",
-        "gemini-3.0-flash",
-        "gemini-flash-latest",
-        "gemini-2.0-flash",
-    ]
-    skip_kw = (
-        "embedding", "image", "audio", "tts", "pro", "thinking",
-        "deep-research", "robotics", "computer-use", "veo", "imagen",
-        "learnlm", "1.5", "1.0", "2.5",
-    )
-    try:
-        live = [
-            m.name.replace("models/", "")
-            for m in client.models.list()
-            if "generateContent" in (m.supported_actions or [])
-            and "gemini" in m.name.lower()
-            and "flash" in m.name.lower()
-            and not any(k in m.name.lower() for k in skip_kw)
-        ]
-        ordered = []
-        for m in preferred:
-            if m in live and m not in ordered:
-                ordered.append(m)
-        for m in live:
-            if m not in ordered:
-                ordered.append(m)
-        if ordered:
-            return ordered[:max_models]
-    except Exception as list_exc:
-        print(f"Model listing warning: {list_exc}")
-    return preferred[:max_models]
+    """Delegates to centralized version-aware Gemini Flash model resolver (live discovery + verified manifest)."""
+    return gemini_models.get_flash_models(client=client, max_models=max_models)
 
 
 def run_argon_curation(today_str, summary_block, recent_bets, rules_text, audit_text, intel_text, ledger_meta=None):
