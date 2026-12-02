@@ -243,10 +243,6 @@ def run_argon_curation(today_str, summary_block, recent_bets, rules_text, audit_
             )
         return run_active_ticket_audit(today_str, summary_block, intel_text, ledger_meta)
 
-    client = genai.Client(
-        api_key=GEMINI_API_KEY,
-        http_options=types.HttpOptions(api_version="v1beta", timeout=30_000),
-    )
     # Phase 1 Half-Kelly Smart Wager Engine (1U = 5% BR, 18% single / 58% concurrent; Drawdown Brake -> 12% / 40%)
     settled_bankroll = ledger_meta["settled"]
     peak_bankroll = float(ledger_meta.get("peak") or max(100.0, settled_bankroll))
@@ -270,6 +266,30 @@ def run_argon_curation(today_str, summary_block, recent_bets, rules_text, audit_
         "Use exact league tags `UCL` for UEFA Champions League and `LALIGA` for Spanish La Liga."
     )
     slate_header_tag = "All-League Confidence Meter Time-Slot Slate"
+
+    # Deterministic-First Curation Engine:
+    # Whenever Section 3 contains Python-computed [CONFIDENCE METER: XX%] quant lines (Full-Game Sides,
+    # Game Totals, L10-Verified Player Props, and [MARQUEE BEST BET] tags), build the curated slate
+    # deterministically so every refresh is 100% stable, strictly 1-bet-per-game, and immune to
+    # lightweight LLM (Flash-Lite) truncation or hallucinated lines/times.
+    if "[CONFIDENCE METER:" in (intel_text or ""):
+        print(
+            "Using Deterministic Confidence Meter Curation Engine (structured quant tags detected; zero LLM truncation risk).",
+            flush=True,
+        )
+        return _build_deterministic_curated_slate(
+            today_str=today_str,
+            slate_header_tag=slate_header_tag,
+            intel_text=intel_text,
+            ledger_meta=ledger_meta,
+            est_now=est_now,
+            dow=dow,
+        )
+
+    client = genai.Client(
+        api_key=GEMINI_API_KEY,
+        http_options=types.HttpOptions(api_version="v1beta", timeout=30_000),
+    )
 
     prompt = f"""
 You are the Argon Quantitative Sports Betting Engine driving a rapid-compounding $100 to $1,000 Hard Rock Bet Challenge using our **Deterministic 0–100 Confidence Meter** and **Sequential Time-Slot Compounding**.
@@ -690,7 +710,7 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
         )
         if not m_cm:
             continue
-        conf_pct = int(m_cm.group(1))
+        conf_pct = min(99, int(m_cm.group(1)))
         if conf_pct < 78:
             continue
         tier_txt = m_cm.group(2).strip()
@@ -715,7 +735,7 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
 
         gl_m = re.search(r"\|\s*Game & Line:\s*(.+)$", rest_body)
         game_line = f"{mq_reason} | {gl_m.group(1).strip()}" if gl_m else f"{mq_reason} | {matchup}"
-        mk_key = f"{league}:{matchup.lower()}"
+        mk_key = f"{league}:{' '.join(matchup.lower().split())}"
         if mk_key in seen_matchups:
             continue
         seen_matchups.add(mk_key)
@@ -795,11 +815,11 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
             t_min = _time_to_min(time_est)
             if t_min < now_min - 5:
                 continue
-            mk_key = f"{league}:{matchup.lower()}"
+            mk_key = f"{league}:{' '.join(matchup.lower().split())}"
             if per_game_best.get(mk_key, -1) >= conf_pct:
                 continue
             per_game_best[mk_key] = conf_pct
-            candidates = [c for c in candidates if f"{c['league']}:{c['matchup'].lower()}" != mk_key]
+            candidates = [c for c in candidates if f"{c['league']}:{' '.join(c['matchup'].lower().split())}" != mk_key]
             candidates.append({
                 "win_num": win_num,
                 "t_min": t_min,
@@ -874,7 +894,7 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
         rec_m = re.search(r"\(([^()]*@[^()]*)\)\s*$", matchup_and_rec)
         matchup = matchup_and_rec[: rec_m.start()].strip() if rec_m else matchup_and_rec
         rec_raw = rec_m.group(1).strip() if rec_m else ""
-        mk_key = f"{league}:{matchup.lower()}"
+        mk_key = f"{league}:{' '.join(matchup.lower().split())}"
         if per_game_best.get(mk_key, -1) >= conf_pct:
             continue
 
@@ -894,7 +914,7 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
             continue
 
         per_game_best[mk_key] = conf_pct
-        candidates = [c for c in candidates if f"{c['league']}:{c['matchup'].lower()}" != mk_key]
+        candidates = [c for c in candidates if f"{c['league']}:{' '.join(c['matchup'].lower().split())}" != mk_key]
         odds_part = rest_body.split("->")[0].strip()
         game_line = f"{matchup_and_rec} | {odds_part}"
         candidates.append({
@@ -972,24 +992,39 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
         item["raw_st"] = kp["raw_st"]
         item["e_min"] = item["t_min"] + _sport_dur_min(item["league"])
 
-    # Allocate in priority order (highest Half-Kelly edge first) so stronger plays reserve concurrent room first
+    # Allocate in priority order (highest Half-Kelly edge first) so stronger plays reserve concurrent room first.
+    # Keep all qualifying Tier 1/2 plays whose standalone Half-Kelly stake >= $2.00 (up to 12 max) so
+    # dashboard_app.py and format_telegram_slate can show live concurrent-cap status and dynamically unlock
+    # backup plays if the user skips an earlier game or rolls over afternoon winnings.
     for item in sorted(selected, key=lambda x: (-x["kelly_f"], x["t_min"])):
         pk = _peak_overlap_risk(allocated_intervals, item["t_min"], item["e_min"])
         room = max(0.0, max_conc_amt - pk)
-        st = min(item["raw_st"], item["max_single_amt"], room)
+        standalone_st = min(item["raw_st"], item["max_single_amt"])
+        st = min(standalone_st, room)
         st = round(st * 2.0) / 2.0 if st >= 2.0 else 0.0
-        item["stake"] = st
-        item["units"] = round(st / unit_val, 1) if st > 0 else 0.0
+        item["allocated_stake"] = st
         if st > 0:
             allocated_intervals.append({"start": item["t_min"], "end": item["e_min"], "stake": st})
+            item["stake"] = st
+            item["units"] = round(st / unit_val, 1)
+        elif standalone_st >= 2.0:
+            disp_st = round(standalone_st * 2.0) / 2.0
+            item["stake"] = disp_st
+            item["units"] = round(disp_st / unit_val, 1)
+        else:
+            item["stake"] = 0.0
+            item["units"] = 0.0
 
     selected = [x for x in selected if x.get("stake", 0.0) >= 2.0]
+    if len(selected) > 12:
+        selected.sort(key=lambda x: (0 if x.get("allocated_stake", 0.0) >= 2.0 else 1, -x["conf_pct"], -x["kelly_f"], x["t_min"]))
+        selected = selected[:12]
     selected.sort(key=lambda x: (x["t_min"], -x["conf_pct"]))
 
     pend_block = "\n".join(ln.replace("- ", "• ", 1) for ln in pending_lines) if pending_lines else "• *None*"
     out = [
         f"🎯 *{today_str} {slate_header_tag}*",
-        f"Bankroll: ${settled_br:.2f} | Pending: ${pending_tot:.2f} | Available: ${avail_br:.2f} | 1U: ${unit_val:.2f}",
+        f"Bankroll: ${settled_br:.2f} | Pending: ${pending_tot:.2f} | Available: ${avail_br:.2f}",
         "",
         f"*Pending (${pending_tot:.2f}):*",
         pend_block,

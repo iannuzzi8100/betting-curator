@@ -1061,10 +1061,37 @@ def recalculate_remaining_curated_bets(workbook, all_values=None):
                 break
 
     if not target_row_idx or not raw_text:
-        return {"feed_updated": False, "adjustments": [], "settled_bankroll": settled_br}
+        return {
+            "feed_updated": False,
+            "adjustments": [],
+            "settled_bankroll": settled_br,
+            "prev_feed_bankroll": settled_br,
+            "pending_count": len(pending_tickets),
+            "curated_date": row_date or today_str,
+        }
 
     m_br = re.search(r"Bankroll:\s*\$(\d+(?:\.\d{1,2})?)", raw_text)
+    m_pend = re.search(r"Pending:\s*\$(\d+(?:\.\d{1,2})?)", raw_text)
+    m_avail = re.search(r"Available:\s*\$(\d+(?:\.\d{1,2})?)", raw_text)
     feed_br = float(m_br.group(1)) if m_br else settled_br
+    feed_pend = float(m_pend.group(1)) if m_pend else pending_total
+    feed_avail = float(m_avail.group(1)) if m_avail else avail_cash
+
+    # Early no-op guard: if bankroll, pending total, and available cash are unchanged,
+    # never touch curated stakes (prevents $6.00 -> $6.01 penny-rounding drift from triggering false churn).
+    if (
+        abs(settled_br - feed_br) < 0.01
+        and abs(pending_total - feed_pend) < 0.01
+        and abs(avail_cash - feed_avail) < 0.01
+    ):
+        return {
+            "feed_updated": False,
+            "adjustments": [],
+            "settled_bankroll": settled_br,
+            "prev_feed_bankroll": feed_br,
+            "pending_count": len(pending_tickets),
+            "curated_date": row_date,
+        }
 
     lines = raw_text.splitlines()
     # First pass: collect numbered play line indices, window labels, and confidence %
@@ -1153,8 +1180,12 @@ def recalculate_remaining_curated_bets(workbook, all_values=None):
         if not wager_pct or wager_pct <= 0 or settled_br <= 0:
             continue
 
-        new_stake = round(max(2.00, settled_br * (wager_pct / 100.0)), 2) if settled_br >= 2.0 else round(settled_br, 2)
-        if m_stakes:
+        if abs(settled_br - feed_br) < 0.01:
+            continue
+
+        raw_new_stake = max(2.00, settled_br * (wager_pct / 100.0)) if settled_br >= 2.0 else settled_br
+        new_stake = round(raw_new_stake * 2.0) / 2.0 if settled_br >= 2.0 else round(settled_br, 2)
+        if m_stakes and abs(new_stake - old_stake) >= 0.01:
             last_m = m_stakes[-1]
             new_body = pr["body"][: last_m.start()] + f"${new_stake:.2f}" + pr["body"][last_m.end() :]
             lines[pr["line_idx"]] = pr["prefix"] + new_body
@@ -1891,9 +1922,9 @@ def run_settlement(notify_telegram=True):
         try:
             with open(".tg_changed", "w", encoding="utf-8") as f:
                 f.write(str(max(1, updated_count + shadow_summary.get("graded_count", 0))))
-            if updated_count > 0 or recalc["feed_updated"]:
+            if updated_count > 0:
                 with open(".settled_changed", "w", encoding="utf-8") as f:
-                    f.write(str(max(1, updated_count)))
+                    f.write(str(updated_count))
         except Exception:
             pass
 
