@@ -29,6 +29,8 @@ def _parse_num(val):
     if val is None:
         return 0.0
     s = str(val).replace("$", "").replace(",", "").replace("+", "").strip()
+    if s.startswith("(") and s.endswith(")"):
+        s = "-" + s[1:-1].strip()
     try:
         return float(s)
     except Exception:
@@ -74,15 +76,34 @@ def reconcile_sheet_balance(delta=None, target_cash=None, note=""):
     est_tz = datetime.timezone(datetime.timedelta(hours=-5))
     today_str = datetime.datetime.now(est_tz).strftime("%Y-%m-%d")
 
+    # If target_cash reconciliation is re-run on the same day and the top row is already
+    # a same-day Adjustment row, replace it in-place rather than stacking duplicate adjustments.
+    replace_top_adj = False
+    top_adj_bet_id = None
+    top_idx = header_idx + 1
+    if delta is None and target_cash is not None and top_idx < len(all_vals):
+        top_r = all_vals[top_idx]
+        if (
+            top_r
+            and str(top_r[0]).strip().startswith("BET-")
+            and len(top_r) > 10
+            and str(top_r[1]).strip() == today_str
+            and str(top_r[10]).strip().lower() == "adjustment"
+        ):
+            replace_top_adj = True
+            top_adj_bet_id = str(top_r[0]).strip()
+
     max_bet_num = 0
     total_net_pl = 0.0
     pending_total = 0.0
-    for r in all_vals[header_idx + 1 :]:
+    for idx, r in enumerate(all_vals[header_idx + 1 :], start=header_idx + 1):
         if not r or not str(r[0]).strip().startswith("BET-"):
             continue
         bn = _bet_num(r[0])
         if bn > max_bet_num:
             max_bet_num = bn
+        if replace_top_adj and idx == top_idx:
+            continue
         res_l = str(r[10]).strip().lower() if len(r) > 10 else ""
         stake = _parse_num(r[8]) if len(r) > 8 else 0.0
         net_pl = _parse_num(r[12]) if len(r) > 12 else 0.0
@@ -97,20 +118,31 @@ def reconcile_sheet_balance(delta=None, target_cash=None, note=""):
     if delta is None and target_cash is not None:
         delta = round(float(target_cash) - cur_cash, 2)
 
+    insert_row = header_idx + 2
     if delta is None or abs(float(delta)) < 0.01:
-        print(f"No cash reconciliation needed (cur_br=${cur_br:.2f}, pending=${pending_total:.2f}, cash=${cur_cash:.2f}).")
+        if replace_top_adj:
+            ws.delete_rows(insert_row)
+            print(f"Removed unneeded same-day adjustment {top_adj_bet_id} (cur_br=${cur_br:.2f}, cash=${cur_cash:.2f}).")
+        else:
+            print(f"No cash reconciliation needed (cur_br=${cur_br:.2f}, pending=${pending_total:.2f}, cash=${cur_cash:.2f}).")
         return None
 
     delta_r = round(float(delta), 2)
-    insert_row = header_idx + 2
-    bet_id = f"BET-{max_bet_num + 1:03d}"
-    row_payload = build_adjustment_row(bet_id, insert_row, today_str, delta_r, note=note)
-    ws.insert_row(row_payload, index=insert_row, value_input_option="USER_ENTERED")
+    if replace_top_adj and top_adj_bet_id:
+        bet_id = top_adj_bet_id
+        row_payload = build_adjustment_row(bet_id, insert_row, today_str, delta_r, note=note)
+        ws.update(range_name=f"A{insert_row}:P{insert_row}", values=[row_payload], value_input_option="USER_ENTERED")
+        action_word = "Updated"
+    else:
+        bet_id = f"BET-{max_bet_num + 1:03d}"
+        row_payload = build_adjustment_row(bet_id, insert_row, today_str, delta_r, note=note)
+        ws.insert_row(row_payload, index=insert_row, value_input_option="USER_ENTERED")
+        action_word = "Inserted"
 
     new_br = round(cur_br + delta_r, 2)
     new_cash = round(cur_cash + delta_r, 2)
     print(
-        f"Inserted {bet_id} Adjustment ({delta_r:+.2f}) at row {insert_row}. "
+        f"{action_word} {bet_id} Adjustment ({delta_r:+.2f}) at row {insert_row}. "
         f"Bankroll: ${cur_br:.2f} -> ${new_br:.2f} | Available Cash: ${cur_cash:.2f} -> ${new_cash:.2f}"
     )
     return {"bet_id": bet_id, "delta": delta_r, "new_br": new_br, "new_cash": new_cash}
