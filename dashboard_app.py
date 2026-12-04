@@ -419,7 +419,7 @@ def fetch_dashboard_data():
             return "SGP"
         if re.search(r"^(over|under)\s+\d{2,3}", s) or re.search(r"\b(over|under)\s+\d{2,3}(?:\.\d+)?\s+total", s):
             return "Game Total"
-        if re.search(r"\b(assists|points|rebounds|threes|shots|yards|touchdown|hits|strikeouts|saves|pra|pts|reb|ast|goals\s+over)\b", s):
+        if re.search(r"\b(assists?|points?|rebounds?|threes?|3-?point(?:ers?|\s+field\s+goals?)?|3-?pt|3pm|field\s+goals?|shots?|sog|yards?|touchdowns?|hits|strikeouts?|saves|pra|pts|reb|ast|goals\s+over)\b", s):
             return "Player Prop"
         if re.search(r"\b(1h|1st\s*half|first\s*half)\b", s):
             return "1st Half"
@@ -3698,7 +3698,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             if (bt.includes("parlay")) return "Parlay";
             if (bt.includes("sgp")) return "SGP";
             if (/^(over|under)\s+\d{2,3}/i.test(s) || /\b(over|under)\s+\d{2,3}(?:\.\d+)?\s+total/i.test(s)) return "Game Total";
-            if (/\b(assists|points|rebounds|threes|shots|yards|touchdown|hits|strikeouts|saves|pra|pts|reb|ast)\b/i.test(s)) return "Player Prop";
+            if (/\b(assists?|points?|rebounds?|threes?|3-?point(?:ers?|\s+field\s+goals?)?|3-?pt|3pm|field\s+goals?|shots?|sog|yards?|touchdowns?|hits|strikeouts?|saves|pra|pts|reb|ast)\b/i.test(s)) return "Player Prop";
             if (/\b(ml|moneyline|to\s+win)\b/i.test(s)) return "Moneyline";
             if (/[+-]\d+(?:\.\d+)?/.test(s)) return "Spread";
             return "Other";

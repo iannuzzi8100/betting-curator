@@ -127,7 +127,7 @@ def get_tracker_sheet(workbook=None):
 
 # --- 2. FETCH FINAL SCORES & PLAYER BOX SCORES FROM ESPN ---
 def fetch_boxscore_players(path, event_id, league_name):
-    """Fetches player box-score stats for completed games to grade player props (NHL G/A/PTS/SOG, NBA PTS/REB/AST/PRA, NFL/CFB passing/rushing/receiving)."""
+    """Fetches player box-score stats for completed games to grade player props (NHL G/A/PTS/SOG, NBA PTS/REB/AST/3PM/PRA, NFL/CFB passing/rushing/receiving)."""
     url = f"https://site.api.espn.com/apis/site/v2/sports/{path}/summary?event={event_id}"
     players_out = {}
     try:
@@ -158,12 +158,25 @@ def fetch_boxscore_players(path, event_id, league_name):
                             pts = int(stat_map.get("PTS", 0) or 0)
                             reb = int(stat_map.get("REB", 0) or 0)
                             ast = int(stat_map.get("AST", 0) or 0)
-                            players_out[ath_name] = {
+                            raw_3pt = str(
+                                stat_map.get("3PT", stat_map.get("3FG", stat_map.get("3PM", ""))) or ""
+                            ).strip()
+                            tpm = None
+                            if "-" in raw_3pt:
+                                tpm = int(float(raw_3pt.split("-", 1)[0] or 0))
+                            elif "/" in raw_3pt:
+                                tpm = int(float(raw_3pt.split("/", 1)[0] or 0))
+                            elif raw_3pt and raw_3pt.replace(".", "", 1).isdigit():
+                                tpm = int(float(raw_3pt))
+                            entry = {
                                 "PTS": pts,
                                 "REB": reb,
                                 "AST": ast,
                                 "PRA": pts + reb + ast,
                             }
+                            if tpm is not None:
+                                entry["3PM"] = tpm
+                            players_out[ath_name] = entry
                         except Exception:
                             pass
                     elif league_name in ("NFL", "CFB"):
@@ -209,7 +222,7 @@ def fetch_final_scores(target_dates, pending_bets=None):
         b_txt = f"{b.get('selections', '')} {b.get('notes', '')}".lower()
         is_prop = bool(
             re.search(
-                r"\b(?:rebounds?|assists?|points?|shots?|sog|goals?|pra|pts|reb|ast|yards?|passing|rushing|receiving|receptions?|carries|completions?|attempts?|touchdowns?)\b",
+                r"\b(?:rebounds?|assists?|points?|shots?|sog|goals?|3-?point(?:ers?)?|3-?pt|3pm|threes?|field\s+goals?|pra|pts|reb|ast|yards?|passing|rushing|receiving|receptions?|carries|completions?|attempts?|touchdowns?)\b",
                 b_txt,
             )
         )
@@ -390,7 +403,7 @@ def _grade_straight_bet_deterministic(bet, final_games):
     sel = str(bet.get("selections", "") or "").strip()
     if not sel or ("+" in sel and " + " in sel):
         return None
-    if re.search(r"\b(?:1h|1st\s*half|first\s*half|rebounds?|assists?|shots?|sog|goals?|pra|yards|touchdowns?)\b", sel, flags=re.I):
+    if re.search(r"\b(?:1h|1st\s*half|first\s*half|rebounds?|assists?|shots?|sog|goals?|3-?point(?:ers?)?|3-?pt|3pm|threes?|field\s+goals?|pra|yards|touchdowns?)\b", sel, flags=re.I):
         return None
     # Distinguish player points props (e.g. "Ryan Nugent-Hopkins Total Points Over 0.5") from game totals ("Over 216.5 Total Points")
     if re.search(r"\bpoints?\b", sel, flags=re.I):
@@ -612,10 +625,38 @@ def _grade_straight_bet_deterministic(bet, final_games):
     return None
 
 
+def _parse_sel_time_minutes(txt):
+    m_tm = re.search(r"(\d{1,2}):(\d{2})\s*(AM|PM)", str(txt or ""), flags=re.I)
+    if not m_tm:
+        return None
+    hr = int(m_tm.group(1))
+    mn = int(m_tm.group(2))
+    ap = m_tm.group(3).upper()
+    if ap == "PM" and hr != 12:
+        hr += 12
+    elif ap == "AM" and hr == 12:
+        hr = 0
+    return hr * 60 + mn
+
+
+def _bet_date_window(bet):
+    bet_date_clean = str(bet.get("date", "") or "").replace("-", "").strip()
+    bet_next_date = ""
+    if len(bet_date_clean) == 8 and bet_date_clean.isdigit():
+        try:
+            bet_next_date = (datetime.strptime(bet_date_clean, "%Y%m%d") + timedelta(days=1)).strftime("%Y%m%d")
+        except Exception:
+            bet_next_date = ""
+    else:
+        bet_date_clean = ""
+    return bet_date_clean, bet_next_date
+
+
 def _grade_player_prop_deterministic(bet, final_games):
     """
-    Deterministic grader for Straight Player Props (NBA/NCAAM PTS/REB/AST/PRA, NHL PTS/G/A/SOG)
-    against completed ESPN player_boxscore records. Returns None if player is absent (DNP) or not matched.
+    Deterministic grader for Straight Player Props (NBA/NCAAM PTS/REB/AST/3PM/PRA, NHL PTS/G/A/SOG, NFL/CFB passing/rushing/receiving)
+    against completed ESPN player_boxscore records. Strictly scoped to games on/after the bet's EST date.
+    Returns None if player is absent (DNP) or not matched.
     """
     b_type = str(bet.get("bet_type", "") or "").strip().lower()
     if "parlay" in b_type or "sgp" in b_type:
@@ -638,7 +679,7 @@ def _grade_player_prop_deterministic(bet, final_games):
     side = "over" if raw_side in ("over", "o") else "under"
     line = float(m_ou.group(2))
 
-    # Identify stat category
+    # Identify stat category (3PM MUST come before G and PTS so "3-Point Field Goals" matches 3PM, not NHL Goals)
     stat_patterns = [
         ("PASS_YDS", r"\b(?:passing\s+yards?|pass\s+yards?|pass\s+yds)\b"),
         ("RUSH_YDS", r"\b(?:rushing\s+yards?|rush\s+yards?|rush\s+yds)\b"),
@@ -647,6 +688,7 @@ def _grade_player_prop_deterministic(bet, final_games):
         ("REC", r"\b(?:receptions?|catches)\b"),
         ("COMP", r"\b(?:completions?|pass\s+completions?)\b"),
         ("PRA", r"\b(?:pts\s*\+\s*reb\s*\+\s*ast|points\s*\+\s*rebounds\s*\+\s*assists|pra)\b"),
+        ("3PM", r"\b(?:total\s+)?(?:3-?point\s+field\s+goals?|3-?pointers?|3-?pt(?:s|\s+field\s+goals?)?|three-?pointers?|threes?|3pm)\b"),
         ("SOG", r"\b(?:total\s+)?(?:shots\s+on\s+goal|shots|sog)\b"),
         ("REB", r"\b(?:total\s+)?(?:rebounds?|rebs?)\b"),
         ("AST", r"\b(?:total\s+)?(?:assists?|asts?)\b"),
@@ -666,6 +708,8 @@ def _grade_player_prop_deterministic(bet, final_games):
 
     sp = _canonical_sport(bet.get("sport", ""))
     full_sel_norm = _normalize_ascii_text(sel)
+    bet_date_clean, bet_next_date = _bet_date_window(bet)
+    sel_time_min = _parse_sel_time_minutes(sel)
 
     # Candidate player name is text before whichever comes first: stat keyword or Over/Under
     cut_pos = min(stat_pos, m_ou.start())
@@ -685,6 +729,12 @@ def _grade_player_prop_deterministic(bet, final_games):
             g_league = _canonical_sport(g.get("league", ""))
             if sp and sp != "MULTI-SPORT" and g_league and g_league != sp:
                 continue
+            g_est_date = str(g.get("game_date_est") or g.get("date") or "").replace("-", "").strip()
+            if len(bet_date_clean) == 8 and len(g_est_date) == 8:
+                if g_est_date < bet_date_clean:
+                    continue
+                if bet_next_date and g_est_date > bet_next_date:
+                    continue
             h_toks = [_normalize_ascii_text(g.get("home_team", "")), _normalize_ascii_text(g.get("home_short", ""))]
             a_toks = [_normalize_ascii_text(g.get("away_team", "")), _normalize_ascii_text(g.get("away_short", ""))]
             h_hit = any(t and len(t) >= 3 and t in full_sel_norm for t in h_toks)
@@ -732,6 +782,19 @@ def _grade_player_prop_deterministic(bet, final_games):
         g_league = _canonical_sport(g.get("league", ""))
         if sp and sp != "MULTI-SPORT" and g_league and g_league != sp:
             continue
+        # Strictly prevent matching yesterday's completed game on back-to-back slates (e.g. NHL/NBA B2Bs)
+        g_est_date = str(g.get("game_date_est") or g.get("date") or "").replace("-", "").strip()
+        if len(bet_date_clean) == 8 and len(g_est_date) == 8:
+            if g_est_date < bet_date_clean:
+                continue
+            if bet_next_date and g_est_date > bet_next_date:
+                continue
+
+        date_bonus = 500 if (len(bet_date_clean) == 8 and g_est_date == bet_date_clean) else 0
+        time_bonus = 0
+        if sel_time_min is not None and g.get("start_minutes_est") is not None:
+            if abs(int(g["start_minutes_est"]) - sel_time_min) <= 15:
+                time_bonus = 200
 
         h_norm = _normalize_ascii_text(g.get("home_team", ""))
         a_norm = _normalize_ascii_text(g.get("away_team", ""))
@@ -754,8 +817,9 @@ def _grade_player_prop_deterministic(bet, final_games):
             elif len(cand_tokens) == 1 and len(cand_tokens[0]) >= 4 and ath_tokens and cand_tokens[0] == ath_tokens[-1] and team_bonus > 0:
                 sc = 60
 
-            if sc > 0 and (sc + team_bonus) > best_score:
-                best_score = sc + team_bonus
+            total_sc = sc + team_bonus + date_bonus + time_bonus
+            if sc > 0 and total_sc > best_score:
+                best_score = total_sc
                 best_match = (g, ath_name, stats)
 
     if not best_match:
@@ -802,6 +866,30 @@ def grade_pending_bets(pending_bets, final_games):
     if not remaining_for_gemini or not GEMINI_API_KEY:
         return list(graded_map.values())
 
+    # Strictly filter scoreboard records passed to Gemini so earlier days' completed games
+    # can NEVER cause premature pre-game grading of today's pending bets.
+    bet_dates_clean = [
+        _bet_date_window(b)[0]
+        for b in remaining_for_gemini
+        if _bet_date_window(b)[0]
+    ]
+    min_bet_date = min(bet_dates_clean) if bet_dates_clean else ""
+    games_for_gemini = []
+    for g in final_games:
+        g_est_date = str(g.get("game_date_est") or g.get("date") or "").replace("-", "").strip()
+        if min_bet_date and len(g_est_date) == 8 and g_est_date < min_bet_date:
+            continue
+        games_for_gemini.append(g)
+
+    if not any(g.get("completed") for g in games_for_gemini):
+        return list(graded_map.values())
+
+    remaining_by_bid = {
+        str(b.get("bet_id", "")).strip(): b
+        for b in remaining_for_gemini
+        if str(b.get("bet_id", "")).strip()
+    }
+
     client = genai.Client(api_key=GEMINI_API_KEY)
 
     prompt = f"""
@@ -817,7 +905,7 @@ GRADING RULES:
 6. For totals (e.g., "Under 57.5", "Over 216.0"), compare "total_points" (away_score + home_score) strictly against the line; if total_points equals the exact whole-number line, grade "Push".
 7. For moneylines (e.g., "Toledo ML", "Tennessee TO WIN"), verify the selected team's score is strictly greater than the opponent's score. For Soccer/EPL/UCL 3-way moneylines (team to win), a draw is "Lost" (not Push).
 8. For point spreads (e.g., "Middle Tennessee -7.5", "Kentucky +4.5", "Oregon State -7.0"), compute (selected_team_score + spread) vs opponent_score: > opponent is "Won", < opponent is "Lost", exact equality is "Push".
-9. For player props (e.g., "Over 0.5 Points", "Under 0.5 Points", "Over 1.5 Shots", "Over 22.5 Points"), check the player's entry in "player_boxscore" on the completed game (NHL: PTS = G + A, Shots = SOG; NBA/NCAAM: PTS, REB, AST, PRA). If the game is completed and the player is in "player_boxscore", grade strictly against the prop line.
+9. For player props (e.g., "Over 0.5 Points", "Under 2.5 3-Point Field Goals", "Over 1.5 Shots", "Over 22.5 Points"), check the player's entry in "player_boxscore" on the completed game (NHL: PTS = G + A, Shots = SOG; NBA/NCAAM: PTS, REB, AST, 3PM, PRA). If the game is completed and the player is in "player_boxscore", grade strictly against the prop line.
 10. STRICT DATE & KICKOFF GUARDRAIL: NEVER grade a bet against a game whose "game_date_est" is earlier than the bet's "date", and NEVER guess a different game's kickoff time for a total bet without team names (if the exact kickoff time "start_time_est" does not uniquely match a completed game on that date, keep the bet "Pending").
 
 TAGGING RULES:
@@ -832,7 +920,7 @@ PENDING BETS:
 {json.dumps(remaining_for_gemini, indent=2)}
 
 ESPN SCOREBOARD DATA:
-{json.dumps(final_games, indent=2)}
+{json.dumps(games_for_gemini, indent=2)}
 
 Respond ONLY with valid JSON matching this exact schema:
 {{
@@ -873,6 +961,30 @@ Respond ONLY with valid JSON matching this exact schema:
                 bid = str(s.get("bet_id", "")).strip()
                 res_v = str(s.get("result", "")).strip()
                 if bid and bid not in graded_map and res_v in ("Won", "Lost", "Push"):
+                    b_obj = remaining_by_bid.get(bid)
+                    if b_obj:
+                        b_date, b_next = _bet_date_window(b_obj)
+                        b_sp = _canonical_sport(b_obj.get("sport", ""))
+                        has_valid_completed = False
+                        for g in games_for_gemini:
+                            if not g.get("completed"):
+                                continue
+                            g_sp = _canonical_sport(g.get("league", ""))
+                            if b_sp and b_sp not in ("MULTI-SPORT", "SOCCER", "OTHER") and g_sp and g_sp != b_sp:
+                                continue
+                            g_dt = str(g.get("game_date_est") or g.get("date") or "").replace("-", "").strip()
+                            if b_date and len(g_dt) == 8:
+                                if g_dt < b_date or (b_next and g_dt > b_next):
+                                    continue
+                            has_valid_completed = True
+                            break
+                        if not has_valid_completed:
+                            print(
+                                f"Guardrail rejected premature Gemini grade for {bid} ({res_v}): "
+                                f"no completed {b_sp or 'matching'} game on/after {b_obj.get('date')}.",
+                                flush=True,
+                            )
+                            continue
                     graded_map[bid] = s
         except Exception as e:
             print(f"Error parsing Gemini settlement response: {e}", flush=True)
@@ -1268,7 +1380,7 @@ def _classify_shadow_market(sel_text):
     ):
         return "Game Total"
     if re.search(
-        r"\b(?:assists?|points?|rebounds?|threes?|3-?pointers?|shots(?:\s+on\s+goal)?|sog|goals?|yards?|touchdowns?|hits|strikeouts?|saves|pra|pts|reb|ast)\b",
+        r"\b(?:assists?|points?|rebounds?|threes?|3-?point(?:ers?|\s+field\s+goals?)?|3-?pt|3pm|field\s+goals?|shots(?:\s+on\s+goal)?|sog|goals?|yards?|touchdowns?|hits|strikeouts?|saves|pra|pts|reb|ast)\b",
         s,
     ):
         return "Player Prop"
@@ -1664,7 +1776,9 @@ def run_shadow_grading(workbook, tracker_all_values=None, existing_final_games=N
             valid_dates.add((dt_obj + timedelta(days=1)).strftime("%Y%m%d"))
         play_games = [
             g for g in combined_games
-            if not valid_dates or not g.get("date") or str(g.get("date")).replace("-", "") in valid_dates
+            if not valid_dates
+            or not (g.get("game_date_est") or g.get("date"))
+            or str(g.get("game_date_est") or g.get("date")).replace("-", "") in valid_dates
         ]
         graded = _grade_straight_bet_deterministic(bet_obj, play_games) or _grade_player_prop_deterministic(bet_obj, play_games)
         if not graded:
