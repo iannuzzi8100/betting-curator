@@ -645,19 +645,44 @@ def _parse_shadow_clv(row):
     return None
 
 
+def _dedup_shadow_rows(shadow_rows):
+    """Deduplicates Shadow Grading Log rows by (date, normalized selection, market), preferring Placed over Skipped/Watchlist."""
+    rank = {"placed": 3, "skipped": 2, "watchlist": 1}
+    by_key = {}
+    order = []
+    for r in (shadow_rows or []):
+        if not r or len(r) < 9:
+            continue
+        dt = str(r[0] or "").strip()
+        mkt = str(r[2] or "").strip().lower()
+        sel = _norm_exact(str(r[3] or ""))
+        if not dt or not sel:
+            continue
+        key = (dt, sel, mkt)
+        ex_rank = rank.get(str(r[7] or "").strip().lower(), 0)
+        has_clv = 1 if _parse_shadow_clv(r) is not None else 0
+        score = (ex_rank, has_clv)
+        if key not in by_key:
+            order.append(key)
+            by_key[key] = (score, r)
+        elif score > by_key[key][0]:
+            by_key[key] = (score, r)
+    return [by_key[k][1] for k in order]
+
+
 def compute_pillar_weights_from_rows(shadow_rows, min_total_graded=25, min_pillar_n=8):
     """
     Computes bounded Bayesian-shrunk weight multipliers [0.55, 1.35] for each Confidence Meter pillar
     from historical `Shadow Grading Log` rows (`[Date, Sport, Market, Selection, Odds, Conf%, Pillars, Execution, Result, FlatPL, ScoreNote, GradedAt, CLV%]`).
     Blends empirical Win Rate with Closing Line Value (CLV%) when >= 4 CLV samples exist.
+    Learns across Placed, Skipped, and Watchlist shadow rows (deduplicated).
     Returns (weights: dict[pillar_key -> float], summary_note: str).
     """
     stats = {k: {"w": 0, "l": 0, "clv_sum": 0.0, "clv_n": 0} for k in PILLAR_PATTERNS}
     total_graded = 0
+    deduped_rows = _dedup_shadow_rows(shadow_rows)
 
-    for r in (shadow_rows or []):
-        if not r or len(r) < 9:
-            continue
+    for r in deduped_rows:
         res_l = str(r[8]).strip().lower()
         if res_l not in ("won", "lost"):
             continue
@@ -763,15 +788,14 @@ def compute_pillar_scorecard_from_rows(shadow_rows, min_total_graded=25, min_pil
     Returns full per-pillar performance breakdown + CLV + calibration progress for the web app Analytics
     page and Weekly Digest. Single source of truth aligned with `compute_pillar_weights_from_rows`.
     """
+    deduped_rows = _dedup_shadow_rows(shadow_rows)
     weights, cal_note = compute_pillar_weights_from_rows(
-        shadow_rows, min_total_graded=min_total_graded, min_pillar_n=min_pillar_n
+        deduped_rows, min_total_graded=min_total_graded, min_pillar_n=min_pillar_n
     )
     stats = {k: {"wins": 0, "losses": 0, "pushes": 0, "flat_units": 0.0, "clv_sum": 0.0, "clv_n": 0} for k in PILLAR_PATTERNS}
     total_graded = 0
 
-    for r in (shadow_rows or []):
-        if not r or len(r) < 9:
-            continue
+    for r in deduped_rows:
         res_l = str(r[8]).strip().lower()
         if res_l not in ("won", "lost", "push"):
             continue
@@ -828,6 +852,67 @@ def compute_pillar_scorecard_from_rows(shadow_rows, min_total_graded=25, min_pil
         "note": cal_note,
         "pillars": pillars_out,
     }
+
+
+def compute_sport_market_scorecard_from_rows(shadow_rows):
+    """
+    Aggregates deduplicated Shadow Grading Log rows by Sport and by Sport x Market (including CLV%),
+    so the dashboard and Weekly Digest clearly show what works (e.g. NBA Props) vs. what leaks.
+    """
+    deduped = _dedup_shadow_rows(shadow_rows)
+    by_sport = {}
+    by_sport_mkt = {}
+
+    def _acc(mp, key, res_l, flat_pl, clv_val):
+        b = mp.setdefault(key, {"label": key, "wins": 0, "losses": 0, "pushes": 0, "total": 0, "flat_units": 0.0, "clv_sum": 0.0, "clv_n": 0})
+        b["total"] += 1
+        if res_l == "won":
+            b["wins"] += 1
+        elif res_l == "lost":
+            b["losses"] += 1
+        else:
+            b["pushes"] += 1
+        b["flat_units"] = round(b["flat_units"] + flat_pl, 2)
+        if clv_val is not None:
+            b["clv_sum"] += clv_val
+            b["clv_n"] += 1
+
+    for r in deduped:
+        res_l = str(r[8]).strip().lower()
+        if res_l not in ("won", "lost", "push"):
+            continue
+        sp = str(r[1] or "OTHER").strip().upper() or "OTHER"
+        if sp in ("CBB", "NCAAB"):
+            sp = "NCAAM"
+        mkt = str(r[2] or "Other").strip() or "Other"
+        try:
+            flat_pl = float(str(r[9]).replace("+", "").replace("U", "").strip()) if len(r) > 9 and r[9] != "" else 0.0
+        except Exception:
+            flat_pl = 0.0
+        clv_val = _parse_shadow_clv(r)
+        _acc(by_sport, sp, res_l, flat_pl, clv_val)
+        _acc(by_sport_mkt, f"{sp} {mkt}", res_l, flat_pl, clv_val)
+
+    def _fin(mp):
+        out = []
+        for b in mp.values():
+            dec = b["wins"] + b["losses"]
+            out.append({
+                "label": b["label"],
+                "wins": b["wins"],
+                "losses": b["losses"],
+                "pushes": b["pushes"],
+                "total": b["total"],
+                "win_pct": round((b["wins"] / dec) * 100.0, 1) if dec > 0 else 0.0,
+                "flat_units": b["flat_units"],
+                "flat_roi": round((b["flat_units"] / dec) * 100.0, 1) if dec > 0 else 0.0,
+                "avg_clv": round(b["clv_sum"] / b["clv_n"], 1) if b["clv_n"] > 0 else None,
+                "clv_n": b["clv_n"],
+            })
+        out.sort(key=lambda x: (x["flat_units"], x["win_pct"], x["total"]), reverse=True)
+        return out
+
+    return {"by_sport": _fin(by_sport), "by_sport_market": _fin(by_sport_mkt)}
 
 
 def prefetch_espn_summaries(sport, league, event_ids, max_workers=8, timeout=10):

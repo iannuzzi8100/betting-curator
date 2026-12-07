@@ -1150,6 +1150,239 @@ def append_to_curator_feed(gc, today_str, curated_message):
     ])
 
 
+SHADOW_WATCHLIST_TAB = "Shadow Watchlist"
+SHADOW_WATCHLIST_HEADERS = [
+    "Date",
+    "Sport",
+    "Market",
+    "Selection",
+    "Odds",
+    "Confidence %",
+    "Pillars",
+    "Matchup",
+    "Source",
+    "Logged At",
+]
+
+
+def _classify_watchlist_market(pick_str, is_prop=False, is_total=False):
+    if is_prop:
+        return "Player Prop"
+    if is_total:
+        return "Game Total"
+    s = str(pick_str or "").lower()
+    if re.search(r"\b(?:ml|moneyline|to\s+win)\b", s):
+        return "Moneyline"
+    if re.search(r"\b(?:over|under)\s+\d", s):
+        return "Game Total"
+    if re.search(r"(?:^|\s)[+-]\d+(?:\.\d+)?(?:\s|$)", re.sub(r"\([^)]*\)", "", s)):
+        return "Spread"
+    return "Other"
+
+
+def extract_shadow_watchlist_candidates(intel_text, today_str, est_now=None, curated_message="", max_items=30):
+    """
+    Extracts shadow-only learning candidates (Near-Miss 62-77%, Cap-Overflow 78%+, and Chased/Filtered Controls)
+    from today's scraped Intel Doc so settler.py can grade 3-5x more labeled outcomes + CLV without risking cash
+    or cluttering Telegram / live slates.
+    """
+    curated_low = str(curated_message or "").lower()
+    candidates = []
+    seen = set()
+
+    def _norm_pick_key(sport, sel):
+        core = re.sub(r"\([^)]*\)", "", str(sel or "")).lower()
+        core = re.sub(r"[^a-z0-9.+ -]", " ", core)
+        core = " ".join(core.split())
+        return f"{sport}|{core}"
+
+    def _add_candidate(sport, market, pick_str, odds_str, conf_pct, reasons_str, matchup, is_chased=False):
+        if conf_pct < 60 or conf_pct > 99:
+            return
+        sel_clean = re.sub(r"\s*\([+-]\d{3,4}\)\s*$", "", str(pick_str or "")).strip()
+        if not sel_clean or "EXCEEDS" in sel_clean.upper() or "NO PLAYABLE" in sel_clean.upper():
+            return
+        # Skip plays already on today's live curated slip (already shadow-graded via Curator Feed)
+        if sel_clean.lower() in curated_low:
+            return
+        key = _norm_pick_key(sport, sel_clean)
+        if key in seen:
+            return
+        seen.add(key)
+
+        if is_chased or "Chased" in reasons_str or "ALREADY STEAMED" in reasons_str or "Soccer -1.5" in reasons_str:
+            source = "Control (Filtered)"
+        elif conf_pct >= 78:
+            source = "Cap-Overflow (78%+)"
+        else:
+            source = "Near-Miss (60-77%)"
+
+        # Prioritize under-sampled quantitative pillars so self-calibration converges rapidly
+        rarity_bonus = 0
+        for rare_tag in ("Season Net-Diff", "MoneyPuck", "0d-Rest B2B", "3-in-4 Fatigue", "Torvik", "Goalie", "Home/Road Split", "Road Warrior", "Early Prop Steam"):
+            if rare_tag in reasons_str:
+                rarity_bonus += 6
+
+        candidates.append({
+            "priority": conf_pct + rarity_bonus + (10 if source == "Near-Miss (60-77%)" else (14 if source == "Cap-Overflow (78%+)" else 0)),
+            "date": today_str,
+            "sport": sport,
+            "market": market,
+            "selection": sel_clean,
+            "odds": odds_str,
+            "confidence_pct": conf_pct,
+            "pillars": reasons_str[:300],
+            "matchup": matchup,
+            "source": source,
+        })
+
+    for ln in (intel_text or "").splitlines():
+        if "[CONFIDENCE METER:" not in ln:
+            continue
+        is_chased = ("DO NOT CHASE LATE" in ln) or ("Chased Prop Steam" in ln)
+        is_total_q = "TOTAL QUANT]" in ln
+        is_prop_q = "PROP STEAM]" in ln
+        is_side_q = ("QUANT]" in ln and not is_total_q)
+        if not (is_side_q or is_total_q or is_prop_q):
+            continue
+
+        if is_prop_q:
+            m_ph = re.match(
+                r"^\s*-\s*\[([A-Z0-9]+)\s+PROP\s+STEAM\]\s*\[WINDOW\s*\d+:[^\]]*\]\s*\([^)]+\)\s*(.+?)\s*\(([^)]+)\)\s+(.+?)\s*(?:\[QUANT PROP VERIFIED\]|\[Open|\[CONFIDENCE)",
+                ln.strip(),
+            )
+            if not m_ph:
+                continue
+            league = m_ph.group(1).strip().upper()
+            if league in ("CBB", "NCAAB"):
+                league = "NCAAM"
+            p_name = m_ph.group(2).strip()
+            matchup = m_ph.group(3).strip()
+            m_cm = re.search(
+                r"\[CONFIDENCE METER:\s*(\d{2,3})%\s*\|[^|]+\|[^->\]]+(?:\s*->\s*Top Play:\s*([^\]]+))?\]",
+                ln.strip(),
+            )
+            if not m_cm:
+                continue
+            conf_pct = min(99, int(m_cm.group(1)))
+            top_play_full = (m_cm.group(2) or "").strip()
+            if not top_play_full:
+                continue
+            pick_str = top_play_full
+            reasons_str = ""
+            m_pr = re.match(r"^(.+?\([+-]\d{3,4}\))\s*\((.+)\)$", top_play_full)
+            if m_pr:
+                pick_str = m_pr.group(1).strip()
+                reasons_str = m_pr.group(2).strip()
+            m_odds = re.search(r"\(([+-]\d{3,4})\)", pick_str)
+            if not m_odds:
+                continue
+            o_int = int(m_odds.group(1))
+            if o_int < -155 or o_int > 130:
+                continue
+            _add_candidate(league, "Player Prop", pick_str, m_odds.group(1), conf_pct, reasons_str, matchup, is_chased=is_chased)
+            continue
+
+        m_hdr = re.match(
+            r"^\s*-\s*\[([A-Z0-9]+)(?:\s+TOTAL)?\s+QUANT\]\s*\[WINDOW\s*\d+:[^\]]*\]\s*\([^)]+\)\s*(.+?)\s*->\s*(.+)$",
+            ln.strip(),
+        )
+        if not m_hdr:
+            continue
+        league = m_hdr.group(1).strip().upper()
+        if league in ("CBB", "NCAAB"):
+            league = "NCAAM"
+        matchup_and_rec = m_hdr.group(2).strip()
+        rest_body = m_hdr.group(3).strip()
+        m_cm = re.search(
+            r"\[CONFIDENCE METER:\s*(\d{2,3})%\s*\|[^|]+\|[^->]+->\s*Top Play:\s*([^\]]+)\]",
+            rest_body,
+        )
+        if not m_cm:
+            continue
+        conf_pct = min(99, int(m_cm.group(1)))
+        top_play_full = m_cm.group(2).strip()
+        pick_str = top_play_full
+        reasons_str = ""
+        m_pr = re.match(r"^(.+?\([+-]\d{3,4}\))\s*\((.+)\)$", top_play_full)
+        if m_pr:
+            pick_str = m_pr.group(1).strip()
+            reasons_str = m_pr.group(2).strip()
+        m_odds = re.search(r"\(([+-]\d{3,4})\)", pick_str)
+        if not m_odds:
+            continue
+        o_int = int(m_odds.group(1))
+        if o_int < -155 or o_int > 130:
+            continue
+
+        rec_m = re.search(r"\(([^()]*@[^()]*)\)\s*$", matchup_and_rec)
+        matchup = matchup_and_rec[: rec_m.start()].strip() if rec_m else matchup_and_rec
+        rec_raw = rec_m.group(1).strip() if rec_m else ""
+        if "@" in matchup and not is_total_q:
+            a_full, h_full = [x.strip() for x in matchup.split("@", 1)]
+            if "@" in rec_raw:
+                a_rec_part, h_rec_part = [x.strip() for x in rec_raw.split("@", 1)]
+                a_ab = a_rec_part.split()[0] if a_rec_part else ""
+                h_ab = h_rec_part.split()[0] if h_rec_part else ""
+                if a_ab and re.match(rf"^{re.escape(a_ab)}\b", pick_str):
+                    pick_str = re.sub(rf"^{re.escape(a_ab)}\b", a_full, pick_str, count=1)
+                elif h_ab and re.match(rf"^{re.escape(h_ab)}\b", pick_str):
+                    pick_str = re.sub(rf"^{re.escape(h_ab)}\b", h_full, pick_str, count=1)
+
+        mkt = _classify_watchlist_market(pick_str, is_prop=False, is_total=is_total_q)
+        _add_candidate(league, mkt, pick_str, m_odds.group(1), conf_pct, reasons_str, matchup, is_chased=is_chased)
+
+    candidates.sort(key=lambda x: (-x["priority"], -x["confidence_pct"], x["sport"]))
+    return candidates[:max_items]
+
+
+def log_shadow_watchlist(gc, today_str, intel_text, est_now=None, curated_message=""):
+    """Appends deduplicated daily Shadow Watchlist plays to the dedicated 'Shadow Watchlist' tab."""
+    try:
+        cands = extract_shadow_watchlist_candidates(intel_text, today_str, est_now=est_now, curated_message=curated_message)
+        if not cands:
+            return 0
+        sh = open_tracker_workbook(gc)
+        try:
+            ws = sh.worksheet(SHADOW_WATCHLIST_TAB)
+        except Exception:
+            ws = sh.add_worksheet(title=SHADOW_WATCHLIST_TAB, rows=1000, cols=len(SHADOW_WATCHLIST_HEADERS))
+            ws.append_row(SHADOW_WATCHLIST_HEADERS, value_input_option="USER_ENTERED")
+        existing_rows = ws.get_all_values()
+        existing_keys = set()
+        for r in existing_rows[1:]:
+            if len(r) >= 4 and str(r[0]).strip() == today_str:
+                existing_keys.add(f"{str(r[1]).strip().upper()}|{' '.join(str(r[3]).lower().split())}|{str(r[2]).strip().lower()}")
+
+        est_now = est_now or datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=-5)))
+        ts_label = est_now.strftime("%Y-%m-%d %I:%M %p EST")
+        to_add = []
+        for c in cands:
+            k = f"{c['sport'].upper()}|{' '.join(c['selection'].lower().split())}|{c['market'].lower()}"
+            if k in existing_keys:
+                continue
+            existing_keys.add(k)
+            to_add.append([
+                c["date"],
+                c["sport"],
+                c["market"],
+                c["selection"],
+                c["odds"],
+                c["confidence_pct"],
+                c["pillars"],
+                c["matchup"],
+                c["source"],
+                ts_label,
+            ])
+        if to_add:
+            ws.append_rows(to_add, value_input_option="USER_ENTERED")
+            print(f"Shadow Watchlist: Logged {len(to_add)} near-miss / control shadow candidate(s) for {today_str}.", flush=True)
+        return len(to_add)
+    except Exception as exc:
+        print(f"Shadow Watchlist warning (non-fatal): {exc}", flush=True)
+        return 0
+
+
 def _build_curated_inline_keyboard(message):
     rows = []
     play_idx = 0
@@ -1586,6 +1819,7 @@ def main():
         today_str, summary_block, recent_bets, rules_text, audit_text, intel_text, ledger_meta=curation_meta
     )
     append_to_curator_feed(gc, today_str, curated_message)
+    log_shadow_watchlist(gc, today_str, intel_text, est_now=est_now, curated_message=curated_message)
     tg_html = format_telegram_slate(curated_message, ledger_meta=curation_meta if ignore_cap else ledger_meta, today_str=today_str)
     send_telegram_alert(tg_html, raw_message=tg_html)
 
