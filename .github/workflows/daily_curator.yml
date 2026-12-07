@@ -1,5 +1,9 @@
 name: Daily Betting Intel Scrape & 9:12 AM Telegram Curator
 
+concurrency:
+  group: daily-betting-pipeline
+  cancel-in-progress: false
+
 on:
   schedule:
     - cron: '7,37 12-23,0-4 * * *' # Every 30 min off-peak (:07/:37, 07:07 AM–11:37 PM EST) — Fallback Telegram sync & live settlement
