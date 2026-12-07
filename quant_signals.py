@@ -145,8 +145,9 @@ def extract_game_injury_impact(sum_data, label, a_abbr, h_abbr, a_name, h_name):
             if status not in ("out", "doubtful", "injured reserve", "suspension"):
                 continue
             out_names.add(_norm_exact(p_name))
-            # Filter out long-term IR noise on NFL/CFB unless QB; focus on Out / Doubtful active impact
-            if lbl in ("NFL", "CFB") and status == "injured reserve" and pos != "QB":
+            # Filter out long-term IR stashes across all leagues (except NFL/CFB QBs) so bench/IR noise
+            # doesn't falsely inflate team injury edges or Teammate-OUT usage spikes on every game.
+            if status == "injured reserve" and not (lbl in ("NFL", "CFB") and pos == "QB"):
                 continue
             out_by_abbr[side_abbr].append(f"{p_name} ({pos or 'P'})")
             if lbl in ("NFL", "CFB") and pos == "QB":
@@ -621,6 +622,10 @@ PILLAR_PATTERNS = {
     "home_road_split": r"(?:Home/Road Split|Road Warrior Split)",
     "net_diff": r"Season Net-Diff",
     "moneypuck_xgf": r"MoneyPuck xGF%",
+    "prop_l10": r"L10 Hit Rate",
+    "prop_l5": r"L5 Avg",
+    "prop_steam": r"(?:Early Prop Steam|Prop Juice Steam|Sharp Prop Steam)",
+    "prop_usage": r"Teammate-OUT Usage",
 }
 
 
@@ -746,6 +751,10 @@ PILLAR_LABELS = {
     "home_road_split": "Home / Road Splits",
     "net_diff": "Season Net Differential",
     "moneypuck_xgf": "MoneyPuck 5v5 xGF%",
+    "prop_l10": "Prop L10 Hit Rate",
+    "prop_l5": "Prop L5 Cushion",
+    "prop_steam": "Prop Line/Juice Steam",
+    "prop_usage": "Prop Teammate-OUT Usage",
 }
 
 
@@ -1043,21 +1052,27 @@ def score_quant_player_prop(
     team_abbr="",
     injury_info=None,
     weather_info=None,
+    pillar_weights=None,
 ):
     """
     Deterministic Quant Player Prop Confidence Meter combining:
     1. Free ESPN L10 Boxscore Hit Rate (requires >= 5 games)
-    2. L5 Recent Average Cushion vs Posted Prop Line
-    3. ESPN Core API Prop Line/Juice Steam
-    4. Teammate-OUT Usage/Minutes Spike (while excluding injured/questionable players)
-    5. Severe NFL Weather (passing props) & Odds Sweet-Spot (-145 to +115)
+    2. L5 Recent Average Cushion vs Posted Prop Line (stricter absolute margin on <=1.5 low lines; supporting trend, not double-counted as separate independent edge)
+    3. Early Prop Juice/Line Steam (penalizes already-heavily-steamed / chased prices >= +7% or steamed past -135)
+    4. Active Teammate-OUT Usage Spike (excludes injured/questionable/IR players themselves)
+    5. Severe NFL Weather (passing props), NHL High-Variance Haircut (-7), & Self-Calibrated Pillar Weights
     Returns (score: int, reasons: list[str], is_verified: bool).
-    Only props with n >= 5, L10 hit rate >= 70%, and >= 2 independent signals earn `is_verified=True`.
+    Only props with n >= 5, L10 hit rate >= 70%, and >= 2 aligned signals earn `is_verified=True`.
     """
     if cur_odds is None or cur_odds < -155 or cur_odds > 130 or cur_line is None:
         return 0, [], False
 
     inj = injury_info or {}
+    pw = pillar_weights or {}
+
+    def _w(pts, key):
+        return int(round(pts * float(pw.get(key, 1.0))))
+
     p_norm = _norm_exact(player_name)
     # Never bet a player who is Out, Doubtful, or Questionable themselves
     if p_norm and (p_norm in (inj.get("out_names") or set()) or p_norm in (inj.get("questionable_names") or set())):
@@ -1067,9 +1082,11 @@ def score_quant_player_prop(
     reasons = []
     pillars = 0
     indep_edges = 0
+    is_chased_prop = False
     is_over = str(dir_side or "").strip().lower() == "over"
+    lbl = str(label or "").upper()
 
-    # Pillar 1: L10 Boxscore Hit Rate & L5 Average Cushion
+    # Pillar 1: L10 Boxscore Hit Rate & Supporting L5 Average Cushion
     hit_rate = 0.0
     n_games = 0
     if gamelog_stats and gamelog_stats.get("n", 0) >= 5:
@@ -1080,60 +1097,74 @@ def score_quant_player_prop(
         l5_avg = float(gamelog_stats["l5_avg"])
         l10_avg = float(gamelog_stats["l10_avg"])
 
+        l10_fired = False
         if hit_rate >= 80.0:
-            score += 16
+            pts = _w(14, "prop_l10")
+            score += pts
             pillars += 1
             indep_edges += 1
-            reasons.append(f"L10 Hit Rate {hits}/{n_games} ({hit_rate:.0f}%) (+16)")
+            l10_fired = True
+            reasons.append(f"L10 Hit Rate {hits}/{n_games} ({hit_rate:.0f}%) (+{pts})")
         elif hit_rate >= 70.0:
-            score += 11
+            pts = _w(10, "prop_l10")
+            score += pts
             pillars += 1
             indep_edges += 1
-            reasons.append(f"L10 Hit Rate {hits}/{n_games} ({hit_rate:.0f}%) (+11)")
+            l10_fired = True
+            reasons.append(f"L10 Hit Rate {hits}/{n_games} ({hit_rate:.0f}%) (+{pts})")
         elif hit_rate <= 40.0:
             score -= 15
             reasons.append(f"Weak L10 Hit Rate {hits}/{n_games} ({hit_rate:.0f}%) (-15)")
 
-        # L5 recent trend cushion relative to posted line
+        # L5 recent trend cushion relative to posted line.
+        # Low-count lines (<= 1.5, e.g., NHL 0.5 pts or NBA 1.5 3PM) require a real >= 0.45 absolute cushion
+        # so noisy 0.8 vs 0.5 averages don't earn full cushion points.
         denom = max(1.0, abs(cur_line))
-        cush_pct = ((l5_avg - cur_line) / denom * 100.0) if is_over else ((cur_line - l5_avg) / denom * 100.0)
-        if cush_pct >= 15.0 and ((l10_avg > cur_line) if is_over else (l10_avg < cur_line)):
-            score += 9
+        raw_margin = (l5_avg - cur_line) if is_over else (cur_line - l5_avg)
+        cush_pct = (raw_margin / denom) * 100.0
+        low_line_strong = (abs(cur_line) > 1.5) or (raw_margin >= 0.45)
+        l10_confirms = (l10_avg > cur_line) if is_over else (l10_avg < cur_line)
+
+        if cush_pct >= 15.0 and low_line_strong and l10_confirms:
+            pts = _w(7, "prop_l5")
+            score += pts
             pillars += 1
-            indep_edges += 1
-            reasons.append(f"L5 Avg {l5_avg:.1f} vs {cur_line:g} (+{cush_pct:.0f}% cushion) (+9)")
-        elif cush_pct >= 8.0:
-            score += 5
+            if not l10_fired:
+                indep_edges += 1
+            reasons.append(f"L5 Avg {l5_avg:.1f} vs {cur_line:g} (+{cush_pct:.0f}% cushion) (+{pts})")
+        elif cush_pct >= 8.0 and ((abs(cur_line) > 1.5) or (raw_margin >= 0.25)):
+            pts = _w(3, "prop_l5")
+            score += pts
             pillars += 1
-            indep_edges += 1
-            reasons.append(f"L5 Avg {l5_avg:.1f} vs {cur_line:g} (+5)")
+            reasons.append(f"L5 Avg {l5_avg:.1f} vs {cur_line:g} (+{pts})")
         elif cush_pct <= -8.0:
             score -= 10
             reasons.append(f"L5 Avg {l5_avg:.1f} Opposes Line (-10)")
 
-    # Pillar 2: Prop Juice/Line Steam
-    if imp_shift >= 7.0:
-        score += 10
+    # Pillar 2: Prop Juice/Line Steam (reward early moderate move; PENALIZE already-chased steam!)
+    if imp_shift >= 7.0 or (imp_shift >= 4.0 and cur_odds <= -135):
+        score -= 10
+        is_chased_prop = True
+        reasons.append(f"Chased Prop Steam +{imp_shift:.1f}% (-10)")
+    elif imp_shift >= 3.0 and cur_odds >= -130:
+        pts = _w(5, "prop_steam")
+        score += pts
         pillars += 1
         indep_edges += 1
-        reasons.append(f"Sharp Prop Steam +{imp_shift:.1f}% (+10)")
-    elif imp_shift >= 4.0:
-        score += 7
-        pillars += 1
-        indep_edges += 1
-        reasons.append(f"Prop Juice Steam +{imp_shift:.1f}% (+7)")
+        reasons.append(f"Early Prop Steam +{imp_shift:.1f}% (+{pts})")
 
-    # Pillar 3: Teammate-OUT Usage / Minutes Boost (Over only, healthy player on injured rotation)
+    # Pillar 3: Active Teammate-OUT Usage Boost (Over only; IR stashes already filtered out)
     team_outs = (inj.get("outs") or {}).get(team_abbr) or []
-    if is_over and len(team_outs) >= 2 and label in ("NBA", "NHL", "NFL"):
-        score += 7
+    if is_over and len(team_outs) >= 2 and lbl in ("NBA", "NHL", "NFL"):
+        pts = _w(4, "prop_usage")
+        score += pts
         pillars += 1
         indep_edges += 1
-        reasons.append(f"Teammate-OUT Usage Spike ({len(team_outs)} out) (+7)")
+        reasons.append(f"Teammate-OUT Usage ({len(team_outs)} active out) (+{pts})")
 
     # Pillar 4: NFL Severe Outdoor Weather (Passing Props)
     if (
-        str(label or "").upper() == "NFL"
+        lbl == "NFL"
         and (weather_info or {}).get("severe")
         and prop_name in ("Total Passing Yards", "Total Passing Touchdowns")
     ):
@@ -1147,24 +1178,31 @@ def score_quant_player_prop(
             reasons.append("Severe Wind/Precip Under (+6)")
 
     # Pillar 5: Odds Sweet-Spot & Confluence
-    if -145 <= cur_odds <= 115:
+    if -140 <= cur_odds <= 115:
         score += 4
         reasons.append(f"Prop Odds Sweet-Spot ({cur_odds:+d}) (+4)")
-    elif -155 <= cur_odds < -145:
+    elif -155 <= cur_odds < -140:
         score += 1
         reasons.append(f"Playable Odds ({cur_odds:+d}) (+1)")
 
     if pillars >= 3 and indep_edges >= 2:
-        score += 6
-        reasons.append(f"{pillars}-Signal Prop Confluence (+6)")
-    elif pillars >= 2 and indep_edges >= 2:
+        score += 5
+        reasons.append(f"{pillars}-Signal Prop Confluence (+5)")
+    elif pillars >= 2 and indep_edges >= 1:
         score += 3
         reasons.append("2-Signal Prop Confluence (+3)")
 
-    is_verified = (n_games >= 5 and hit_rate >= 70.0 and indep_edges >= 2)
+    # Sport-Specific Variance Haircut (NHL props have high zero-point variance; keep active but require elite edge)
+    if lbl == "NHL":
+        score -= 7
+        reasons.append("NHL Prop High-Variance Haircut (-7)")
+
+    is_verified = (n_games >= 5 and hit_rate >= 70.0 and pillars >= 2 and not is_chased_prop)
     if not is_verified and score > 75:
         score = 75
         reasons.append("Unverified Prop Cap (<=75%)")
+    if is_chased_prop and score > 68:
+        score = 68
 
     final_score = max(25, min(94, int(round(score))))
     return final_score, reasons, is_verified

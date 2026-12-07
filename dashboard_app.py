@@ -842,12 +842,12 @@ def _adjust_curated_plays_for_bankroll(
     curated_plays, curated_raw, settled_bankroll, pending_total, pending_tickets, today_tickets, equity_curve=None
 ):
     """
-    Deterministic Half-Kelly Wager Engine (Server-Side):
-    - 1U = 5% of Total Bankroll, rounded cleanly to nearest $0.50 (min $2.00)
-    - Calibrated Win Prob (Confidence 68-99 -> 54.5%-65.5%, odds-adjusted)
-    - Market Kelly multiplier: 0.55x ML | 0.40x Spread/Prop/Total | 0.30x new leagues (UCL/LALIGA, max 10%)
-    - 18% single-bet cap & 58% concurrent overlap exposure cap across exact start->finish intervals
-    - Drawdown Brake (< $75 or > 20% off peak -> tightens to 12% single / 40% concurrent)
+    Deterministic Fractional Kelly Wager Engine (Server-Side):
+    - 1U = 5% of Total Bankroll, dynamic micro-bankroll floor ($0.50 <$25 / $1.00 <$50 / $2.00 >=$50)
+    - Calibrated Win Prob (Confidence 70-99 -> 54.5%-62.0%, odds-adjusted)
+    - Market Kelly multiplier: 0.50x 2-way ML | 0.35x Spread/Prop/Total | 0.25x NHL & Soccer (EPL/UCL/LALIGA, max 6% DD / 8% Growth)
+    - 15% single-bet cap & 50% concurrent overlap exposure cap across exact start->finish intervals
+    - Drawdown Brake (< $75 or > 20% off peak -> tightens to 10% single / 35% concurrent)
     - $1,000 Endgame Goal-Lock Brake (never risk more than needed to cross $1,000)
     """
     if not curated_plays or settled_bankroll <= 0:
@@ -856,10 +856,11 @@ def _adjust_curated_plays_for_bankroll(
     avail_cash = round(max(0.0, settled_bankroll - pending_total), 2)
     peak_br = max([100.0, settled_bankroll] + [float(pt.get("bankroll", 0) or 0) for pt in (equity_curve or [])])
     is_dd = (settled_bankroll < 75.0) or (peak_br > 0 and ((peak_br - settled_bankroll) / peak_br) > 0.20)
-    base_single_pct = 0.12 if is_dd else 0.18
-    max_conc_pct = 0.40 if is_dd else 0.58
+    base_single_pct = 0.10 if is_dd else 0.15
+    max_conc_pct = 0.35 if is_dd else 0.50
     unit_val = max(0.01, settled_bankroll * 0.05)
     max_conc_amt = settled_bankroll * max_conc_pct
+    min_st, st_step = (0.50, 0.25) if settled_bankroll < 25.0 else ((1.00, 0.50) if settled_bankroll < 50.0 else (2.00, 0.50))
 
     def _dur_min(sp, sel_txt=""):
         u = _normalize_sport(sp).upper()
@@ -943,17 +944,16 @@ def _adjust_curated_plays_for_bankroll(
         odds_i = int(p.get("odds") or -110)
         b_mult = (odds_i / 100.0) if odds_i > 0 else (100.0 / abs(odds_i))
         cp = float(p.get("confidence_pct") if p.get("confidence_pct") is not None else 74)
-        p_win = 0.59 + (max(0.0, min(99.0, cp) - 70.0) / 29.0) * 0.09
+        p_win = 0.55 + (max(0.0, min(99.0, cp) - 70.0) / 29.0) * 0.08
         full_k = max(0.0, (p_win * b_mult - (1.0 - p_win)) / b_mult) if b_mult > 0 else 0.0
         sp_u = _normalize_sport(p.get("sport", "")).upper()
         sel_txt = str(p.get("selection") or title)
         is_ml = bool(re.search(r"\b(ml|moneyline|to\s+win)\b", sel_txt, flags=re.I)) and not bool(
             re.search(r"\b(over|under)\s+\d", sel_txt, flags=re.I)
         )
-        is_nhl = sp_u == "NHL"
-        is_new_lg = sp_u in ("UCL", "LALIGA")
-        k_mult = 0.30 if (is_nhl or is_new_lg) else (0.55 if is_ml else 0.35)
-        eff_single_pct = min(base_single_pct, 0.08) if is_nhl else (min(base_single_pct, 0.10) if is_new_lg else base_single_pct)
+        is_high_var = sp_u in ("NHL", "EPL", "UCL", "LALIGA")
+        k_mult = 0.30 if is_high_var else (0.50 if is_ml else 0.35)
+        eff_single_pct = min(base_single_pct, 0.06 if is_dd else 0.08) if is_high_var else base_single_pct
         max_single_amt = settled_bankroll * eff_single_pct
         kelly_f = full_k * k_mult
         raw_st = min(max_single_amt, settled_bankroll * kelly_f)
@@ -970,7 +970,8 @@ def _adjust_curated_plays_for_bankroll(
         pk = _peak_overlap(allocated_intervals, item["s"], item["e"])
         room = max(0.0, max_conc_amt - pk)
         st = min(item["raw_st"], item["max_s"], room)
-        new_stake = round(st * 2.0) / 2.0 if st >= 2.0 else 0.0
+        cand_st = round(round(st / st_step) * st_step, 2) if st > 0 else 0.0
+        new_stake = cand_st if cand_st >= min_st else 0.0
         p["stake"] = new_stake
         p["units"] = round(new_stake / unit_val, 1) if new_stake > 0 else 0.0
         p["wager_pct"] = round((new_stake / settled_bankroll) * 100.0, 1) if settled_bankroll > 0 else 0.0
@@ -2902,28 +2903,31 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const eqPts = data.equity_curve || [];
       const peakBr = Math.max(100, settledBr, ...eqPts.map(pt => Number(pt.bankroll || 0)));
       const isDrawdown = (settledBr < 75) || (peakBr > 0 && ((peakBr - settledBr) / peakBr) > 0.20);
-      const baseSinglePct = isDrawdown ? 0.12 : 0.18;
+      const baseSinglePct = isDrawdown ? 0.10 : 0.15;
       const baseUnit = Math.max(0.01, settledBr * 0.05);
+      const minStake = settledBr < 25 ? 0.50 : (settledBr < 50 ? 1.00 : 2.00);
+      const stakeStep = settledBr < 25 ? 0.25 : 0.50;
       const b = oddsNum > 0 ? oddsNum / 100 : 100 / Math.max(1, Math.abs(oddsNum));
       const cp = Math.max(70, Math.min(99, Number(confPct || 82)));
-      const pWin = 0.59 + ((cp - 70) / 29) * 0.09;
+      const pWin = 0.55 + ((cp - 70) / 29) * 0.08;
       const fullKelly = b > 0 ? Math.max(0, (pWin * b - (1 - pWin)) / b) : 0;
       const spU = normalizeSport(sportText || "").toUpperCase();
       const isMl = /\b(ml|moneyline|to\s+win)\b/i.test(String(selText || "")) && !/\b(over|under)\s+\d/i.test(String(selText || ""));
-      const isNhl = (spU === "NHL");
-      const isNewLeague = (spU === "UCL" || spU === "LALIGA");
-      const kMult = (isNhl || isNewLeague) ? 0.30 : (isMl ? 0.55 : 0.35);
-      const singlePct = isNhl ? Math.min(baseSinglePct, 0.08) : (isNewLeague ? Math.min(baseSinglePct, 0.10) : baseSinglePct);
+      const isHighVar = (spU === "NHL" || spU === "EPL" || spU === "UCL" || spU === "LALIGA");
+      const kMult = isHighVar ? 0.30 : (isMl ? 0.50 : 0.35);
+      const singlePct = isHighVar ? Math.min(baseSinglePct, isDrawdown ? 0.06 : 0.08) : baseSinglePct;
       const kellyF = fullKelly * kMult;
       let rawStake = Math.min(settledBr * singlePct, settledBr * kellyF, availCash);
       if (settledBr < 1000 && b > 0) {
         const toGoal = (1000 - settledBr) / b;
         if (rawStake > toGoal) rawStake = toGoal;
       }
-      const roundedStake = rawStake >= 2.0 ? Math.round(rawStake * 2) / 2 : 0;
+      const candStake = rawStake > 0 ? Math.round((Math.round(rawStake / stakeStep) * stakeStep) * 100) / 100 : 0;
+      const roundedStake = candStake >= minStake ? candStake : 0;
       const units = roundedStake > 0 ? Math.round((roundedStake / baseUnit) * 10) / 10 : 0;
       return {
         stake: roundedStake,
+        minStake,
         units,
         availCash,
         isDrawdown,
@@ -2934,7 +2938,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     }
 
     function applyKellyRecommendedStake() {
-      if (lastRecommendedKellyStake >= 2.0) {
+      if (lastRecommendedKellyStake >= 0.50) {
         document.getElementById("f-stake").value = lastRecommendedKellyStake.toFixed(2);
         updatePayoutPreview();
       }
@@ -2962,12 +2966,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const confVal = confEl ? parseInt(confEl.value || "82", 10) : 82;
         const hk = computeManualHalfKelly(odds, confVal, selTxt, spTxt);
         lastRecommendedKellyStake = hk.stake;
-        if (hk.stake >= 2.0) {
+        if (hk.stake >= hk.minStake) {
           recEl.textContent = `Rec: ${fmtMoney(hk.stake)} (${hk.units.toFixed(1)}U)`;
           recEl.style.color = "#34d399";
           if (applyBtn) applyBtn.style.display = "inline-block";
         } else {
-          recEl.textContent = `Rec: Pass (<$2 min edge or cash cap)`;
+          recEl.textContent = `Rec: Pass (<${fmtMoney(hk.minStake)} min edge or cash cap)`;
           recEl.style.color = "#fbbf24";
           if (applyBtn) applyBtn.style.display = "none";
         }
@@ -3178,9 +3182,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const eqPts = (data && data.equity_curve) || [];
       const peakBr = Math.max(100, settledBr, ...eqPts.map(pt => Number(pt.bankroll || 0)));
       const isDrawdown = (settledBr < 75) || (peakBr > 0 && ((peakBr - settledBr) / peakBr) > 0.20);
-      const baseSinglePct = isDrawdown ? 0.12 : 0.18;
-      const maxConcPct = isDrawdown ? 0.40 : 0.58;
+      const baseSinglePct = isDrawdown ? 0.10 : 0.15;
+      const maxConcPct = isDrawdown ? 0.35 : 0.50;
       const baseUnit = Math.max(0.01, settledBr * 0.05);
+      const minStake = settledBr < 25 ? 0.50 : (settledBr < 50 ? 1.00 : 2.00);
+      const stakeStep = settledBr < 25 ? 0.25 : 0.50;
       const dateStr = (data && (data.curated_date || data.today)) || "";
 
       // Build active pending intervals & anticipated blowout win pool (used for suggested wagers ONLY — never alters displayed bankroll)
@@ -3251,16 +3257,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const oddsVal = Number(p.odds != null ? p.odds : (fb.odds != null ? fb.odds : -110));
         const b = oddsVal > 0 ? oddsVal / 100 : 100 / Math.max(1, Math.abs(oddsVal));
         const cp = Number(p.confidence_pct != null ? p.confidence_pct : 74);
-        const pWin = 0.59 + (Math.max(0, Math.min(99, cp) - 70) / 29) * 0.09;
+        const pWin = 0.55 + (Math.max(0, Math.min(99, cp) - 70) / 29) * 0.08;
         const fullKellyF = b > 0 ? Math.max(0, (pWin * b - (1 - pWin)) / b) : 0;
         const spU = normalizeSport(p.sport || fb.sport || "").toUpperCase();
         const selTxt = String(p.selection || fb.selection || title);
         const isMl = /\b(ml|moneyline|to\s+win)\b/i.test(selTxt) && !/\b(over|under)\s+\d/i.test(selTxt);
-        const isNhl = (spU === "NHL");
-        const isNewLeague = (spU === "UCL" || spU === "LALIGA");
-        const kMult = (isNhl || isNewLeague) ? 0.30 : (isMl ? 0.55 : 0.35);
-        const mktTag = isNhl ? "NHL 0.30x" : (isNewLeague ? "New League 0.30x" : (isMl ? "ML 0.55x" : "Spread/Prop 0.35x"));
-        const singlePct = isNhl ? Math.min(baseSinglePct, 0.08) : (isNewLeague ? Math.min(baseSinglePct, 0.10) : baseSinglePct);
+        const isHighVar = (spU === "NHL" || spU === "EPL" || spU === "UCL" || spU === "LALIGA");
+        const kMult = isHighVar ? 0.30 : (isMl ? 0.50 : 0.35);
+        const mktTag = isHighVar ? `${spU} 0.30x` : (isMl ? "ML 0.50x" : "Spread/Prop 0.35x");
+        const singlePct = isHighVar ? Math.min(baseSinglePct, isDrawdown ? 0.06 : 0.08) : baseSinglePct;
         const kellyF = fullKellyF * kMult;
         const sMs = estimateCuratedStartMs(p, dateStr);
         const eMs = sMs + getSportDurationMinutes(p.sport || fb.sport, selTxt) * 60000;
@@ -3299,7 +3304,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const pk = peakOverlapRiskMs(allocated, it.sMs, it.eMs);
         const room = Math.max(0, it.effMaxConc - pk);
         const rawAllowed = Math.min(it.rawTarget, it.effMaxSingle, room);
-        const finalStake = rawAllowed >= 2.0 ? Math.round(rawAllowed * 2) / 2 : 0;
+        const candStake = rawAllowed > 0 ? Math.round((Math.round(rawAllowed / stakeStep) * stakeStep) * 100) / 100 : 0;
+        const finalStake = candStake >= minStake ? candStake : 0;
         it.finalStake = finalStake;
         if (finalStake > 0) {
           allocated.push({ start: it.sMs, end: it.eMs, stake: finalStake, label: it.p.__key || "play" });
@@ -3326,9 +3332,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         p.units = units;
         p.wager_pct = Math.round((finalStake / it.effBr) * 1000) / 10;
         p.stake_adjusted = false;
+        const candTarget = it.rawTarget > 0 ? Math.round((Math.round(it.rawTarget / stakeStep) * stakeStep) * 100) / 100 : 0;
         p.__wagerBreakdown = {
           unitSize: Math.round(baseUnit * 100) / 100,
           units,
+          minStake,
           effBr: Math.round(it.effBr * 100) / 100,
           probPct: Math.round(it.pWin * 1000) / 10,
           kellyPct: Math.round(it.kellyF * 1000) / 10,
@@ -3343,8 +3351,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           antIds: it.antIds,
           antProfit: it.antProfit,
           cashNowNote,
-          cappedByOverlap: finalStake === 0 && it.rawTarget >= 2.0,
-          lowEdgePass: finalStake === 0 && it.rawTarget < 2.0,
+          cappedByOverlap: finalStake === 0 && candTarget >= minStake,
+          lowEdgePass: finalStake === 0 && candTarget < minStake,
         };
       }
     }
@@ -3445,7 +3453,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const oddsNum = Number(play.odds != null ? play.odds : (fb.odds != null ? fb.odds : -110));
       const odds = oddsNum > 0 ? `+${oddsNum}` : `${oddsNum}`;
       const stake = Number(play.stake || 0);
-      if (!selections || stake < 2.0) {
+      if (!selections || stake < 0.50) {
         openLogModal(play);
         return;
       }
@@ -6315,8 +6323,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       // Strict Tier 1 & Tier 2 gate (>= 78% confidence ONLY)
       if (p.confidence_pct != null && Number(p.confidence_pct) < 78) return true;
       const wb = p.__wagerBreakdown || null;
+      const effMinStake = (wb && wb.minStake) ? Number(wb.minStake) : 0.50;
       if (wb && wb.lowEdgePass) return true;
-      if (p.status === "remaining" && Number(p.stake || 0) < 2.0 && !(wb && wb.cappedByOverlap)) return true;
+      if (p.status === "remaining" && Number(p.stake || 0) < effMinStake && !(wb && wb.cappedByOverlap)) return true;
       return false;
     }
 
@@ -6359,7 +6368,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const velBar = document.getElementById("curated-velocity-bar");
       if (velBar) {
         const playableWithTime = upcomingPlays
-          .filter(p => Number(p.stake || 0) >= 2.0)
+          .filter(p => Number(p.stake || 0) >= ((p.__wagerBreakdown && p.__wagerBreakdown.minStake) || 0.50))
           .map(p => {
             const sMs = estimateCuratedStartMs(p, dateStr);
             const durMs = getSportDurationMinutes(p.sport || parseTitleFallback(p.title).sport, p.selection || p.title) * 60000;

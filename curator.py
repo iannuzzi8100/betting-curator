@@ -86,16 +86,34 @@ def _parse_dollar(val):
         return 0.0
 
 
+def _get_min_stake_and_step(eff_br):
+    """Dynamic minimum wager floor & rounding step so low bankrolls never deadlock on a hardcoded $2 floor."""
+    br = float(eff_br or 0.0)
+    if br < 25.0:
+        return 0.50, 0.25
+    if br < 50.0:
+        return 1.00, 0.50
+    return 2.00, 0.50
+
+
+def _round_kelly_stake(raw_amt, eff_br):
+    min_st, step = _get_min_stake_and_step(eff_br)
+    val = float(raw_amt or 0.0)
+    if val <= 0.0:
+        return 0.0
+    rounded = round(round(val / step) * step, 2)
+    return rounded if rounded >= min_st else 0.0
+
+
 def _calc_half_kelly_target(pick_txt, sport_txt, conf_pct, odds_i, eff_br, is_drawdown):
     """
-    Calibrated Variance-Adjusted Half-Kelly Wager Sizing:
-    - Maps Confidence Meter 68-99% -> calibrated win prob 54.5%-65.5%
+    Calibrated Variance-Adjusted Fractional Kelly Wager Sizing:
+    - Maps Confidence Meter 70-99% -> empirically calibrated win prob 55.0%-63.0%
     - Applies sport & market-type Kelly multiplier:
-        * Straight Moneyline (core proven high-ROI edge): 0.55x Kelly
-        * NHL (high single-game variance dampener): 0.30x Kelly + max 8% single cap
-        * New leagues (UCL / LALIGA): 0.30x Kelly + max 10% single cap
+        * Straight 2-way Moneyline (NBA/NFL/CFB/NCAAM/MLB): 0.50x Kelly
+        * High-Variance Leagues (NHL / EPL / UCL / LALIGA): 0.30x Kelly + max 6% drawdown / 8% growth cap
         * Spreads / Totals / Player Props: 0.35x Kelly
-    - Hard caps: 18% single / 58% concurrent (Growth) | 12% single / 40% concurrent (Drawdown Brake)
+    - Hard caps: 15% single / 50% concurrent (Growth) | 10% single / 35% concurrent (Drawdown Brake)
     - $1,000 Goal-Lock Brake: never risk more than needed to cross $1,000.00
     """
     sp_u = str(sport_txt or "").upper()
@@ -103,24 +121,21 @@ def _calc_half_kelly_target(pick_txt, sport_txt, conf_pct, odds_i, eff_br, is_dr
     is_ml = bool(re.search(r"\b(ml|moneyline|to\s+win)\b", pk_u, flags=re.I)) and not bool(
         re.search(r"\b(over|under)\s+\d", pk_u, flags=re.I)
     )
-    is_nhl = sp_u == "NHL"
-    is_new_league = sp_u in ("UCL", "LALIGA")
-    if is_nhl or is_new_league:
+    is_high_var = sp_u in ("NHL", "EPL", "UCL", "LALIGA")
+    if is_high_var:
         k_mult = 0.30
     elif is_ml:
-        k_mult = 0.55
+        k_mult = 0.50
     else:
         k_mult = 0.35
 
-    max_single_pct = 0.12 if is_drawdown else 0.18
-    if is_nhl:
-        max_single_pct = min(max_single_pct, 0.08)
-    elif is_new_league:
-        max_single_pct = min(max_single_pct, 0.10)
+    max_single_pct = 0.10 if is_drawdown else 0.15
+    if is_high_var:
+        max_single_pct = min(max_single_pct, 0.06 if is_drawdown else 0.08)
 
     b_mult = (odds_i / 100.0) if odds_i > 0 else (100.0 / max(1, abs(odds_i)))
     cp = conf_pct if conf_pct is not None else 74
-    p_win = 0.59 + (max(0, min(99, cp) - 70) / 29.0) * 0.09
+    p_win = 0.55 + (max(0, min(99, cp) - 70) / 29.0) * 0.08
     full_kelly = max(0.0, (p_win * b_mult - (1.0 - p_win)) / b_mult) if b_mult > 0 else 0.0
     adj_kelly = full_kelly * k_mult
     raw_st = min(eff_br * max_single_pct, eff_br * adj_kelly)
@@ -182,15 +197,15 @@ def read_tracker_context(gc):
 
     available_bankroll = max(0.0, round(settled_bankroll - pending_total, 2))
     is_drawdown = (settled_bankroll < 75.0) or (peak_bankroll > 0 and ((peak_bankroll - settled_bankroll) / peak_bankroll) > 0.20)
-    max_conc_ratio = 0.40 if is_drawdown else 0.58
+    max_conc_ratio = 0.35 if is_drawdown else 0.50
     max_exposure_cap = round(settled_bankroll * max_conc_ratio, 2)
     remaining_cap_amt = max(0.0, round(max_exposure_cap - pending_total, 2))
     unit_val_banner = round(settled_bankroll * 0.05, 2)
 
     if is_drawdown:
-        active_tier = f"Drawdown Brake Active (< $75 or >20% off ${peak_bankroll:.2f} peak | 1U = ${unit_val_banner:.2f} | Half-Kelly 12% Single / 40% Concurrent)"
+        active_tier = f"Drawdown Brake Active (< $75 or >20% off ${peak_bankroll:.2f} peak | 1U = ${unit_val_banner:.2f} | Half-Kelly 10% Single / 35% Concurrent)"
     else:
-        active_tier = f"Growth Mode (1U = ${unit_val_banner:.2f} = 5% BR | Half-Kelly 18% Single / 58% Concurrent)"
+        active_tier = f"Growth Mode (1U = ${unit_val_banner:.2f} = 5% BR | Half-Kelly 15% Single / 50% Concurrent)"
 
     verified_bankroll_banner = (
         f"VERIFIED LEDGER NUMBERS (USE EXACTLY THESE IN OUTPUT HEADER):\n"
@@ -227,34 +242,35 @@ def _get_gemini_flash_models(client, max_models=6):
 
 
 def run_argon_curation(today_str, summary_block, recent_bets, rules_text, audit_text, intel_text, ledger_meta=None):
-    ledger_meta = ledger_meta or {"settled": 20.0, "peak": 100.0, "is_drawdown": True, "pending_total": 0.0, "available": 20.0, "max_cap": 8.0, "remaining_cap": 8.0, "pending_lines": []}
+    ledger_meta = ledger_meta or {"settled": 20.0, "peak": 100.0, "is_drawdown": True, "pending_total": 0.0, "available": 20.0, "max_cap": 7.0, "remaining_cap": 7.0, "pending_lines": []}
     remaining_cap = ledger_meta["remaining_cap"]
     available_bankroll = ledger_meta["available"]
+    settled_bankroll = float(ledger_meta.get("settled", 0.0) or 0.0)
+    min_stake, stake_step = _get_min_stake_and_step(settled_bankroll)
 
     # Deterministic Concurrent Exposure Cap Guardrail:
     # If active slate is already at/near the max concurrent cap,
     # switch into PRE-TIPOFF ACTIVE-TICKET RISK & INJURY AUDIT MODE instead of recommending extra bets!
-    if remaining_cap < 2.00:
+    if remaining_cap < min_stake:
         if not ledger_meta["pending_lines"]:
             return (
                 f"🎯 *{today_str} Hard Rock Bet Slate*\n"
-                f"Bankroll: ${ledger_meta['settled']:.2f} | Pending: $0.00 | Available: ${available_bankroll:.2f}\n\n"
-                f"• Holding — remaining exposure cap (${remaining_cap:.2f}) is below minimum $2.00 stake."
+                f"Bankroll: ${settled_bankroll:.2f} | Pending: $0.00 | Available: ${available_bankroll:.2f}\n\n"
+                f"• Holding — remaining exposure cap (${remaining_cap:.2f}) is below minimum ${min_stake:.2f} stake."
             )
         return run_active_ticket_audit(today_str, summary_block, intel_text, ledger_meta)
 
-    # Phase 1 Half-Kelly Smart Wager Engine (1U = 5% BR, 18% single / 58% concurrent; Drawdown Brake -> 12% / 40%)
-    settled_bankroll = ledger_meta["settled"]
+    # Phase 1 Half-Kelly Smart Wager Engine (1U = 5% BR, 15% single / 50% concurrent; Drawdown Brake -> 10% / 35%)
     peak_bankroll = float(ledger_meta.get("peak") or max(100.0, settled_bankroll))
     unit_val = round(settled_bankroll * 0.05, 2)
     is_drawdown = bool(ledger_meta.get("is_drawdown")) or (settled_bankroll < 75.0) or (peak_bankroll > 0 and ((peak_bankroll - settled_bankroll) / peak_bankroll) > 0.20)
-    max_single_pct = 12 if is_drawdown else 18
-    max_conc_pct = 40 if is_drawdown else 58
-    max_single_amt = round(min(available_bankroll, max(2.00, settled_bankroll * (max_single_pct / 100.0))), 2)
+    max_single_pct = 10 if is_drawdown else 15
+    max_conc_pct = 35 if is_drawdown else 50
+    max_single_amt = round(min(available_bankroll, max(min_stake, settled_bankroll * (max_single_pct / 100.0))), 2)
     max_conc_amt = round(settled_bankroll * (max_conc_pct / 100.0), 2)
-    stake_t1_solo = round(max_single_amt * 2) / 2.0
-    stake_t2_solo = round(min(max_single_amt, max(2.00, settled_bankroll * (0.08 if is_drawdown else 0.11))) * 2) / 2.0
-    stake_t3_solo = round(min(max_single_amt, max(2.00, settled_bankroll * (0.05 if is_drawdown else 0.07))) * 2) / 2.0
+    stake_t1_solo = round(round(max_single_amt / stake_step) * stake_step, 2)
+    stake_t2_solo = round(round(min(max_single_amt, max(min_stake, settled_bankroll * (0.06 if is_drawdown else 0.09))) / stake_step) * stake_step, 2)
+    stake_t3_solo = round(round(min(max_single_amt, max(min_stake, settled_bankroll * (0.04 if is_drawdown else 0.06))) / stake_step) * stake_step, 2)
 
     # Always run All-League Best-EV Mode 7 days a week — never block any sport on weekends
     est_now = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=-5)))
@@ -382,7 +398,7 @@ Bankroll: $XX.XX | Pending: $XX.XX | Available: $XX.XX
                 )
                 if response and response.text:
                     txt = response.text.strip()
-                    if available_bankroll >= 2.0 and ("Holding —" in txt or "1." not in txt) and "no plays cleared" not in txt.lower():
+                    if available_bankroll >= min_stake and ("Holding —" in txt or "1." not in txt) and "no plays cleared" not in txt.lower():
                         msg = f"{model_id}: returned stub without numbered plays ({txt[:80]})"
                         print(msg)
                         model_errors.append(msg)
@@ -597,11 +613,12 @@ def _filter_and_size_gemini_slate(txt, ledger_meta, intel_text=""):
             continue
 
         kp = _calc_half_kelly_target(pick_seg, sport, conf_pct, odds_i, settled_br, is_dd)
-        if kp["raw_st"] < 2.0:
+        min_st, _step = _get_min_stake_and_step(settled_br)
+        stake = _round_kelly_stake(kp["raw_st"], settled_br)
+        if stake < min_st:
             dropped_cnt += 1
             continue
 
-        stake = round(kp["raw_st"] * 2.0) / 2.0
         units = round(stake / unit_val, 1)
         wager_str = f"${stake:.2f} ({units:.1f}U)"
 
@@ -625,9 +642,10 @@ def _filter_and_size_gemini_slate(txt, ledger_meta, intel_text=""):
             clean_sublines.append(sl)
         kept_blocks.append({"headline": new_hl, "sublines": clean_sublines})
 
+    min_st_msg, _ = _get_min_stake_and_step(settled_br)
     if dropped_cnt:
         print(
-            f"Tier 1/2 & Half-Kelly Slate Filter: Kept {len(kept_blocks)} Tier 1/2 (78%+) play(s), dropped {dropped_cnt} sub-78% / PASS / <$2 play(s).",
+            f"Tier 1/2 & Half-Kelly Slate Filter: Kept {len(kept_blocks)} Tier 1/2 (78%+) play(s), dropped {dropped_cnt} sub-78% / PASS / <${min_st_msg:.2f} play(s).",
             flush=True,
         )
 
@@ -637,7 +655,7 @@ def _filter_and_size_gemini_slate(txt, ledger_meta, intel_text=""):
 
     if not kept_blocks:
         out_lines.append("")
-        out_lines.append("• Holding — no plays cleared the Tier 1/2 (78%+ confidence) & $2.00 Half-Kelly edge floor.")
+        out_lines.append(f"• Holding — no plays cleared the Tier 1/2 (78%+ confidence) & ${min_st_msg:.2f} Half-Kelly edge floor.")
         return "\n".join(out_lines)
 
     for idx, blk in enumerate(kept_blocks, start=1):
@@ -968,9 +986,10 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
 
     peak_br = float(ledger_meta.get("peak") or max(100.0, settled_br))
     is_dd = bool(ledger_meta.get("is_drawdown")) or (settled_br < 75.0) or (peak_br > 0 and ((peak_br - settled_br) / peak_br) > 0.20)
-    max_conc_pct = 0.40 if is_dd else 0.58
+    max_conc_pct = 0.35 if is_dd else 0.50
     unit_val = max(0.01, settled_br * 0.05)
     max_conc_amt = settled_br * max_conc_pct
+    min_st, _ = _get_min_stake_and_step(settled_br)
 
     # Pre-load any active pending tickets into overlap intervals if times are present
     allocated_intervals = []
@@ -993,31 +1012,28 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
         item["e_min"] = item["t_min"] + _sport_dur_min(item["league"])
 
     # Allocate in priority order (highest Half-Kelly edge first) so stronger plays reserve concurrent room first.
-    # Keep all qualifying Tier 1/2 plays whose standalone Half-Kelly stake >= $2.00 (up to 12 max) so
-    # dashboard_app.py and format_telegram_slate can show live concurrent-cap status and dynamically unlock
-    # backup plays if the user skips an earlier game or rolls over afternoon winnings.
+    # Keep all qualifying Tier 1/2 plays whose standalone Kelly stake clears the dynamic min_st floor (up to 12 max).
     for item in sorted(selected, key=lambda x: (-x["kelly_f"], x["t_min"])):
         pk = _peak_overlap_risk(allocated_intervals, item["t_min"], item["e_min"])
         room = max(0.0, max_conc_amt - pk)
         standalone_st = min(item["raw_st"], item["max_single_amt"])
-        st = min(standalone_st, room)
-        st = round(st * 2.0) / 2.0 if st >= 2.0 else 0.0
+        st = _round_kelly_stake(min(standalone_st, room), settled_br)
         item["allocated_stake"] = st
-        if st > 0:
+        if st >= min_st:
             allocated_intervals.append({"start": item["t_min"], "end": item["e_min"], "stake": st})
             item["stake"] = st
             item["units"] = round(st / unit_val, 1)
-        elif standalone_st >= 2.0:
-            disp_st = round(standalone_st * 2.0) / 2.0
+        elif standalone_st >= min_st:
+            disp_st = _round_kelly_stake(standalone_st, settled_br)
             item["stake"] = disp_st
             item["units"] = round(disp_st / unit_val, 1)
         else:
             item["stake"] = 0.0
             item["units"] = 0.0
 
-    selected = [x for x in selected if x.get("stake", 0.0) >= 2.0]
+    selected = [x for x in selected if x.get("stake", 0.0) >= min_st]
     if len(selected) > 12:
-        selected.sort(key=lambda x: (0 if x.get("allocated_stake", 0.0) >= 2.0 else 1, -x["conf_pct"], -x["kelly_f"], x["t_min"]))
+        selected.sort(key=lambda x: (0 if x.get("allocated_stake", 0.0) >= min_st else 1, -x["conf_pct"], -x["kelly_f"], x["t_min"]))
         selected = selected[:12]
     selected.sort(key=lambda x: (x["t_min"], -x["conf_pct"]))
 
@@ -1033,7 +1049,7 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
     ]
     if not selected:
         out.append("")
-        out.append("• Holding — no plays cleared the Tier 1/2 (78%+ confidence) & $2.00 Half-Kelly edge floor.")
+        out.append(f"• Holding — no plays cleared the Tier 1/2 (78%+ confidence) & ${min_st:.2f} Half-Kelly edge floor.")
     else:
         for idx, p in enumerate(selected, start=1):
             icon = "🔥" if p["conf_pct"] >= 88 else "💎"
@@ -1231,7 +1247,8 @@ def format_telegram_slate(curated_message, ledger_meta=None, today_str=None):
 
     peak_br = float(meta.get("peak") or max(100.0, settled_br))
     is_dd = bool(meta.get("is_drawdown")) or (settled_br < 75.0) or (peak_br > 0 and ((peak_br - settled_br) / peak_br) > 0.20)
-    max_conc_pct = 0.40 if is_dd else 0.58
+    max_conc_pct = 0.35 if is_dd else 0.50
+    min_st, _ = _get_min_stake_and_step(settled_br)
     unit_val = max(0.01, settled_br * 0.05)
 
     def _time_to_min(txt):
@@ -1364,18 +1381,17 @@ def format_telegram_slate(curated_message, ledger_meta=None, today_str=None):
         for p in sorted(active_plays, key=lambda x: (-x["kelly_f"], x["t_min"])):
             pk = _peak_overlap(allocated, p["t_min"], p["e_min"])
             room = max(0.0, max_conc_amt - pk)
-            st = min(p["raw_st"], p["max_single_amt"], room)
-            st = round(st * 2.0) / 2.0 if st >= 2.0 else 0.0
+            st = _round_kelly_stake(min(p["raw_st"], p["max_single_amt"], room), settled_br)
             p["stake"] = st
             p["units"] = round(st / unit_val, 1) if st > 0 else 0.0
-            p["capped_by_overlap"] = (st == 0.0 and p["raw_st"] >= 2.0)
+            p["capped_by_overlap"] = (st == 0.0 and p["raw_st"] >= min_st)
             if st > 0:
                 allocated.append({"start": p["t_min"], "end": p["e_min"], "stake": st})
 
-        # Drop any low-edge plays (<$2 min, not overlap-capped)
+        # Drop any low-edge plays (< min_st, not overlap-capped)
         parsed_plays = [
             p for p in parsed_plays
-            if not p.get("pick_seg") or p.get("stake", 0.0) >= 2.0 or p.get("capped_by_overlap")
+            if not p.get("pick_seg") or p.get("stake", 0.0) >= min_st or p.get("capped_by_overlap")
         ]
 
     # Assemble exact clean HTML message matching screenshot
@@ -1397,12 +1413,12 @@ def format_telegram_slate(curated_message, ledger_meta=None, today_str=None):
 
     if not parsed_plays:
         out.append("")
-        out.append("• Holding — no plays cleared the Tier 1/2 (78%+ confidence) &amp; $2.00 Half-Kelly edge floor.")
+        out.append(f"• Holding — no plays cleared the Tier 1/2 (78%+ confidence) &amp; ${min_st:.2f} Half-Kelly edge floor.")
     else:
         for idx, p in enumerate(parsed_plays, start=1):
             out.append("")
             if p.get("pick_seg"):
-                if p.get("stake", 0.0) >= 2.0:
+                if p.get("stake", 0.0) >= min_st:
                     wager_str = f"${p['stake']:.2f} ({p['units']:.1f}U)"
                 elif settled_br > 0:
                     wager_str = f"Cap Full ({int(max_conc_pct * 100)}%)"

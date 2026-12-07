@@ -1045,6 +1045,13 @@ def _compute_matchup_confidence(
                 else:
                     score += 2
                     reasons.append("NHL -1.5 Plus-Money Puckline (+2)")
+            elif label in ("EPL", "UCL", "LALIGA") and s_sp is not None and s_sp <= -1.5:
+                if s_sp_odds is not None and s_sp_odds < 100:
+                    score -= 8
+                    reasons.append("Soccer -1.5 Minus-Money Handicap Penalty (-8)")
+                else:
+                    score += 1
+                    reasons.append("Soccer -1.5 Plus-Money Handicap (+1)")
             else:
                 score += 8
                 pillars += 1
@@ -1136,7 +1143,7 @@ def _compute_matchup_confidence(
             score -= 6
             reasons.append("Regression Risk Neg NetDiff (-6)")
 
-        # Pillar 4: Sharp Line Movement & Timing (#1 proven shadow ROI pillar; hard auto-kill on Late Chased Steam)
+        # Pillar 4: Sharp Line Movement & Timing (hard auto-kill on Late Chased Steam; base 12 requires fundamental backup to reach 78%)
         if "ALREADY STEAMED" in tags_joined and f"toward {s_abbr}" in tags_joined:
             score -= 30
             is_chased_steam = True
@@ -1144,7 +1151,7 @@ def _compute_matchup_confidence(
         elif ("SPREAD STEAM: Moved" in tags_joined and f"toward {s_abbr}" in tags_joined) or (
             f"ML STEAM: Sharp action steamed {s_abbr}" in tags_joined
         ):
-            pts = _w(15, "sharp_steam")
+            pts = _w(12, "sharp_steam")
             score += pts
             pillars += 1
             indep_edges += 1
@@ -1274,10 +1281,13 @@ def _compute_matchup_confidence(
             score += 4
             reasons.append("2-Pillar Confluence (+4)")
 
-        # Sport-Specific Variance Haircut (NHL single-game goalie/OT variance requires deeper edge confluence)
+        # Sport-Specific Variance Haircuts (NHL goalie/OT & Soccer 3-way draw variance require deeper edge confluence)
         if label == "NHL":
             score -= 5
             reasons.append("NHL High-Variance Haircut (-5)")
+        elif label in ("EPL", "UCL", "LALIGA"):
+            score -= 5
+            reasons.append("Soccer 3-Way Draw Variance Haircut (-5)")
 
         # Guardrails: no high tier without an independent edge, and chased steam is strictly PASS
         if indep_edges == 0 and score > 75:
@@ -1722,7 +1732,12 @@ def fetch_espn_quant_matchups_and_props(return_marquee_meta=False):
                     odds_summary.append(f"ML: {a_abbr} ({a_ml_close:+d}) / {h_abbr} ({h_ml_close:+d}){draw_str}")
                 if h_ml_open is not None and h_ml_close is not None:
                     imp_diff = (american_to_implied(h_ml_close) - american_to_implied(h_ml_open)) * 100.0
-                    if abs(imp_diff) >= 3.5:
+                    if abs(imp_diff) >= 8.0:
+                        steamed_team = h_abbr if imp_diff > 0 else a_abbr
+                        tags.append(
+                            f"[⚠️ ML ALREADY STEAMED ({imp_diff:+.1f}% implied prob shift toward {steamed_team}) — DO NOT CHASE LATE]"
+                        )
+                    elif abs(imp_diff) >= 3.5:
                         steamed_team = h_abbr if imp_diff > 0 else a_abbr
                         tags.append(f"[🔥 ML STEAM: Sharp action steamed {steamed_team} ML ({imp_diff:+.1f}% implied prob shift)]")
 
@@ -1739,7 +1754,8 @@ def fetch_espn_quant_matchups_and_props(return_marquee_meta=False):
                 if h_sp_open is not None and h_sp_close is not None and abs(h_sp_close - h_sp_open) >= 1.0:
                     moved_toward = h_abbr if h_sp_close < h_sp_open else a_abbr
                     delta_sp = abs(h_sp_close - h_sp_open)
-                    if delta_sp >= 2.5:
+                    chased_sp_thresh = 1.0 if (label in soccer_labels or label == "NHL") else 2.5
+                    if delta_sp >= chased_sp_thresh:
                         tags.append(
                             f"[⚠️ SPREAD ALREADY STEAMED ({delta_sp:.1f} pts toward {moved_toward}: {h_sp_open:+.1f} -> {h_sp_close:+.1f}) — DO NOT CHASE LATE]"
                         )
@@ -2225,16 +2241,22 @@ def fetch_espn_quant_matchups_and_props(return_marquee_meta=False):
                             continue
                         cur_line = _safe_float_line(item.get("current", {}).get("target", {}).get("value"))
                         open_line = _safe_float_line(item.get("open", {}).get("target", {}).get("value"))
-                        cur_odds = _safe_int_odds(
-                            item.get("odds", {}).get("american", {}).get("value")
-                            or item.get("current", {}).get("over", {}).get("american")
+                        over_cur_odds = _safe_int_odds(
+                            item.get("current", {}).get("over", {}).get("american")
+                            or item.get("odds", {}).get("american", {}).get("value")
                         )
-                        open_odds = _safe_int_odds(
-                            item.get("odds", {}).get("american", {}).get("open")
-                            or item.get("open", {}).get("over", {}).get("american")
+                        over_open_odds = _safe_int_odds(
+                            item.get("open", {}).get("over", {}).get("american")
+                            or item.get("odds", {}).get("american", {}).get("open")
                         )
+                        under_cur_odds = _safe_int_odds(item.get("current", {}).get("under", {}).get("american"))
+                        under_open_odds = _safe_int_odds(item.get("open", {}).get("under", {}).get("american"))
                         ath_ref = item.get("athlete", {}).get("$ref", "")
-                        if cur_line is None or cur_odds is None or cur_odds < -150 or cur_odds > 120 or not ath_ref:
+                        if cur_line is None or not ath_ref:
+                            continue
+                        valid_over = over_cur_odds is not None and -150 <= over_cur_odds <= 120
+                        valid_under = under_cur_odds is not None and -150 <= under_cur_odds <= 120
+                        if not valid_over and not valid_under:
                             continue
                         m_aid = re.search(r"/athletes/(\d+)", ath_ref)
                         ath_id = m_aid.group(1) if m_aid else ""
@@ -2243,32 +2265,68 @@ def fetch_espn_quant_matchups_and_props(return_marquee_meta=False):
                         line_delta = (cur_line - open_line) if open_line is not None else 0.0
                         if abs(line_delta) > 0.5:
                             continue
-                        imp_shift = (
-                            (american_to_implied(cur_odds) - american_to_implied(open_odds)) * 100.0
-                            if open_odds is not None
+                        over_imp_shift = (
+                            (american_to_implied(over_cur_odds) - american_to_implied(over_open_odds)) * 100.0
+                            if (valid_over and over_open_odds is not None)
+                            else 0.0
+                        )
+                        under_imp_shift = (
+                            (american_to_implied(under_cur_odds) - american_to_implied(under_open_odds)) * 100.0
+                            if (valid_under and under_open_odds is not None)
                             else 0.0
                         )
                         pk_key = (ath_id, prop_name)
                         if pk_key in seen_prop_keys:
                             continue
                         seen_prop_keys.add(pk_key)
-                        # Prioritize steamed props first, plus top main-market balanced props for L10 & usage scanning
-                        prio = (100.0 + imp_shift) if imp_shift >= 4.0 else (20.0 - abs(cur_odds + 110) / 10.0)
+                        # Prioritize early moderate steam (3-6.5%) and balanced main-market lines; avoid prioritizing already-chased steam
+                        best_early = max(
+                            over_imp_shift if 3.0 <= over_imp_shift < 7.0 else 0.0,
+                            under_imp_shift if 3.0 <= under_imp_shift < 7.0 else 0.0,
+                        )
+                        ref_odds = over_cur_odds if valid_over else under_cur_odds
+                        prio = (100.0 + best_early) if best_early >= 3.0 else (20.0 - abs(ref_odds + 110) / 10.0)
                         raw_cands.append(
-                            (prio, max(0.0, imp_shift), ath_id, ath_ref, prop_name, open_line, cur_line, open_odds, cur_odds)
+                            (
+                                prio,
+                                ath_id,
+                                ath_ref,
+                                prop_name,
+                                open_line,
+                                cur_line,
+                                over_open_odds,
+                                over_cur_odds if valid_over else None,
+                                over_imp_shift,
+                                under_open_odds,
+                                under_cur_odds if valid_under else None,
+                                under_imp_shift,
+                            )
                         )
 
                     raw_cands.sort(key=lambda x: x[0], reverse=True)
                     top_cands = raw_cands[:10]
                     if top_cands:
                         gamelogs_map = quant_signals.prefetch_espn_player_gamelogs(
-                            sport, league, [c[2] for c in top_cands], max_workers=6
+                            sport, league, [c[1] for c in top_cands], max_workers=6
                         )
                     else:
                         gamelogs_map = {}
 
                     scored_props = []
-                    for _prio, imp_s, ath_id, ath_ref, prop_name, open_line, cur_line, open_odds, cur_odds in top_cands:
+                    for (
+                        _prio,
+                        ath_id,
+                        ath_ref,
+                        prop_name,
+                        open_line,
+                        cur_line,
+                        over_open_odds,
+                        over_cur_odds,
+                        over_imp_shift,
+                        under_open_odds,
+                        under_cur_odds,
+                        under_imp_shift,
+                    ) in top_cands:
                         cached_ath = athlete_cache.get(ath_ref)
                         if isinstance(cached_ath, tuple):
                             p_name, p_team_abbr = cached_ath
@@ -2292,40 +2350,48 @@ def fetch_espn_quant_matchups_and_props(return_marquee_meta=False):
                             continue
 
                         gl_stats = quant_signals.extract_prop_l10_stats(gamelogs_map.get(ath_id), prop_name)
-                        # Evaluate steamed direction (or both Over/Under on non-steamed main lines to find strongest L10 side)
-                        if imp_s >= 4.0:
-                            dir_opts = ["Over" if cur_odds < (open_odds or cur_odds) else "Under"]
-                        else:
-                            dir_opts = ["Over", "Under"]
+                        # Strictly score each side with its OWN actual odds & directional shift (never apply Over odds to Under!)
+                        side_candidates = []
+                        if over_cur_odds is not None:
+                            side_candidates.append(("Over", over_open_odds, over_cur_odds, max(0.0, over_imp_shift)))
+                        if under_cur_odds is not None:
+                            side_candidates.append(("Under", under_open_odds, under_cur_odds, max(0.0, under_imp_shift)))
 
                         best_p_sc = 0
                         best_p_res = []
                         best_p_dir = "Over"
                         best_p_ver = False
-                        for d_opt in dir_opts:
+                        best_open_o = None
+                        best_cur_o = None
+                        best_imp_s = 0.0
+                        for d_opt, s_open_o, s_cur_o, s_imp_s in side_candidates:
                             sc_i, rs_i, ver_i = quant_signals.score_quant_player_prop(
                                 label=label,
                                 prop_name=prop_name,
                                 dir_side=d_opt,
                                 cur_line=cur_line,
-                                cur_odds=cur_odds,
-                                imp_shift=imp_s if (imp_s >= 4.0) else 0.0,
+                                cur_odds=s_cur_o,
+                                imp_shift=s_imp_s,
                                 gamelog_stats=gl_stats,
                                 player_name=p_name,
                                 team_abbr=p_team_abbr,
                                 injury_info=injury_info,
                                 weather_info=weather_info,
+                                pillar_weights=pillar_weights,
                             )
                             if sc_i > best_p_sc:
                                 best_p_sc = sc_i
                                 best_p_res = rs_i
                                 best_p_dir = d_opt
                                 best_p_ver = ver_i
+                                best_open_o = s_open_o
+                                best_cur_o = s_cur_o
+                                best_imp_s = s_imp_s
 
-                        if best_p_sc >= 78 and best_p_ver:
-                            scored_props.append((best_p_sc, True, p_name, prop_name, best_p_dir, open_line, cur_line, open_odds, cur_odds, best_p_res))
-                        elif imp_s >= 4.0 and best_p_sc >= 65:
-                            scored_props.append((best_p_sc, False, p_name, prop_name, best_p_dir, open_line, cur_line, open_odds, cur_odds, best_p_res))
+                        if best_cur_o is not None and best_p_sc >= 78 and best_p_ver:
+                            scored_props.append((best_p_sc, True, p_name, prop_name, best_p_dir, open_line, cur_line, best_open_o, best_cur_o, best_p_res))
+                        elif best_cur_o is not None and 3.0 <= best_imp_s < 7.0 and best_p_sc >= 65:
+                            scored_props.append((best_p_sc, False, p_name, prop_name, best_p_dir, open_line, cur_line, best_open_o, best_cur_o, best_p_res))
 
                     scored_props.sort(key=lambda x: (1 if x[1] else 0, x[0]), reverse=True)
                     ver_emitted = 0
