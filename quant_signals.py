@@ -626,6 +626,8 @@ PILLAR_PATTERNS = {
     "prop_l5": r"L5 Avg",
     "prop_steam": r"(?:Early Prop Steam|Prop Juice Steam|Sharp Prop Steam)",
     "prop_usage": r"Teammate-OUT Usage",
+    "sharp_novig_ev": r"Sharp No-Vig",
+    "hrb_stale_line": r"HRB Stale Line",
 }
 
 
@@ -780,6 +782,8 @@ PILLAR_LABELS = {
     "prop_l5": "Prop L5 Cushion",
     "prop_steam": "Prop Line/Juice Steam",
     "prop_usage": "Prop Teammate-OUT Usage",
+    "sharp_novig_ev": "Pinnacle/Sharp No-Vig +EV",
+    "hrb_stale_line": "HRB Stale Line vs Sharp",
 }
 
 

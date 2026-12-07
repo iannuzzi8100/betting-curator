@@ -853,8 +853,10 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
             })
             continue
 
+        is_sharp_prop_q = "SHARP PROP QUANT]" in ln
+        is_sharp_q = ("SHARP QUANT]" in ln or is_sharp_prop_q)
         m_hdr = re.match(
-            r"^\s*-\s*\[([A-Z0-9]+)(?:\s+TOTAL)?\s+QUANT\]\s*\[WINDOW\s*(\d+):[^\]]*\]\s*\(([^)]+)\)\s*(.+?)\s*->\s*(.+)$",
+            r"^\s*-\s*\[([A-Z0-9]+)(?:\s+(?:TOTAL|SHARP|SHARP\s+PROP))?\s+QUANT\]\s*\[WINDOW\s*(\d+):[^\]]*\]\s*\(([^)]+)\)\s*(.+?)\s*->\s*(.+)$",
             ln.strip(),
         )
         if not m_hdr:
@@ -900,7 +902,7 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
             o_int = int(m_odds.group(1))
             if o_int < -155 or o_int > 130:
                 continue
-        if not is_total_q:
+        if not is_total_q and not is_sharp_prop_q:
             m_sp = re.search(r"\s(-\d+(?:\.\d+)?)\b", pick_str)
             if m_sp:
                 sp_val = float(m_sp.group(1))
@@ -913,10 +915,11 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
         matchup = matchup_and_rec[: rec_m.start()].strip() if rec_m else matchup_and_rec
         rec_raw = rec_m.group(1).strip() if rec_m else ""
         mk_key = f"{league}:{' '.join(matchup.lower().split())}"
-        if per_game_best.get(mk_key, -1) >= conf_pct:
+        eff_rank = conf_pct + (0.5 if is_sharp_q else 0.0)
+        if per_game_best.get(mk_key, -1) >= eff_rank:
             continue
 
-        if "@" in matchup and not is_total_q:
+        if "@" in matchup and not is_total_q and not is_sharp_prop_q:
             a_full, h_full = [x.strip() for x in matchup.split("@", 1)]
             if "@" in rec_raw:
                 a_rec_part, h_rec_part = [x.strip() for x in rec_raw.split("@", 1)]
@@ -931,7 +934,7 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
         if t_min < now_min - 5:
             continue
 
-        per_game_best[mk_key] = conf_pct
+        per_game_best[mk_key] = eff_rank
         candidates = [c for c in candidates if f"{c['league']}:{' '.join(c['matchup'].lower().split())}" != mk_key]
         odds_part = rest_body.split("->")[0].strip()
         game_line = f"{matchup_and_rec} | {odds_part}"
@@ -1217,9 +1220,9 @@ def extract_shadow_watchlist_candidates(intel_text, today_str, est_now=None, cur
         else:
             source = "Near-Miss (60-77%)"
 
-        # Prioritize under-sampled quantitative pillars so self-calibration converges rapidly
+        # Prioritize under-sampled quantitative & sharp Pinnacle +EV pillars so self-calibration converges rapidly
         rarity_bonus = 0
-        for rare_tag in ("Season Net-Diff", "MoneyPuck", "0d-Rest B2B", "3-in-4 Fatigue", "Torvik", "Goalie", "Home/Road Split", "Road Warrior", "Early Prop Steam"):
+        for rare_tag in ("Sharp No-Vig", "HRB Stale Line", "Season Net-Diff", "MoneyPuck", "0d-Rest B2B", "3-in-4 Fatigue", "Torvik", "Goalie", "Home/Road Split", "Road Warrior", "Early Prop Steam"):
             if rare_tag in reasons_str:
                 rarity_bonus += 6
 
@@ -1283,8 +1286,9 @@ def extract_shadow_watchlist_candidates(intel_text, today_str, est_now=None, cur
             _add_candidate(league, "Player Prop", pick_str, m_odds.group(1), conf_pct, reasons_str, matchup, is_chased=is_chased)
             continue
 
+        is_sharp_prop_q = "SHARP PROP QUANT]" in ln
         m_hdr = re.match(
-            r"^\s*-\s*\[([A-Z0-9]+)(?:\s+TOTAL)?\s+QUANT\]\s*\[WINDOW\s*\d+:[^\]]*\]\s*\([^)]+\)\s*(.+?)\s*->\s*(.+)$",
+            r"^\s*-\s*\[([A-Z0-9]+)(?:\s+(?:TOTAL|SHARP|SHARP\s+PROP))?\s+QUANT\]\s*\[WINDOW\s*\d+:[^\]]*\]\s*\([^)]+\)\s*(.+?)\s*->\s*(.+)$",
             ln.strip(),
         )
         if not m_hdr:
@@ -1318,7 +1322,7 @@ def extract_shadow_watchlist_candidates(intel_text, today_str, est_now=None, cur
         rec_m = re.search(r"\(([^()]*@[^()]*)\)\s*$", matchup_and_rec)
         matchup = matchup_and_rec[: rec_m.start()].strip() if rec_m else matchup_and_rec
         rec_raw = rec_m.group(1).strip() if rec_m else ""
-        if "@" in matchup and not is_total_q:
+        if "@" in matchup and not is_total_q and not is_sharp_prop_q:
             a_full, h_full = [x.strip() for x in matchup.split("@", 1)]
             if "@" in rec_raw:
                 a_rec_part, h_rec_part = [x.strip() for x in rec_raw.split("@", 1)]
@@ -1329,7 +1333,7 @@ def extract_shadow_watchlist_candidates(intel_text, today_str, est_now=None, cur
                 elif h_ab and re.match(rf"^{re.escape(h_ab)}\b", pick_str):
                     pick_str = re.sub(rf"^{re.escape(h_ab)}\b", h_full, pick_str, count=1)
 
-        mkt = _classify_watchlist_market(pick_str, is_prop=False, is_total=is_total_q)
+        mkt = _classify_watchlist_market(pick_str, is_prop=is_sharp_prop_q, is_total=is_total_q)
         _add_candidate(league, mkt, pick_str, m_odds.group(1), conf_pct, reasons_str, matchup, is_chased=is_chased)
 
     candidates.sort(key=lambda x: (-x["priority"], -x["confidence_pct"], x["sport"]))

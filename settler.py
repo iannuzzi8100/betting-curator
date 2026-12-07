@@ -1700,25 +1700,24 @@ def _fetch_espn_closing_odds(espn_path, event_id, cache=None):
     return out
 
 
-def _calc_shadow_clv_pct(play, matched_game, picked_side, closing_cache=None):
+def _calc_closing_clv_with_label(sel_str, odds_str, market_str, matched_game, picked_side, closing_cache=None):
     """
-    Computes Closing Line Value (CLV %) for a shadow-graded ML, Spread, or Game Total play
-    against ESPN's closing line (scoreboard odds or summary pickcenter fallback).
-    Returns formatted string like '+3.2%' or ''.
+    Computes deterministic Closing Line Value (CLV %) and closing line label for an ML, Spread,
+    or Game Total play against ESPN's closing line (scoreboard odds or summary pickcenter fallback).
+    Returns (clv_str, close_label) e.g. ('+3.2%', '-140') or ('', '').
     """
     if not matched_game:
-        return ""
+        return "", ""
     closing = dict(matched_game.get("closing_odds") or {})
-    sel = str(play.get("selection") or "")
-    mkt = str(play.get("market") or "").lower()
+    sel = str(sel_str or "")
+    mkt = str(market_str or _classify_shadow_market(sel)).lower()
 
-    # Fall back to ESPN game summary `pickcenter` when completed scoreboard stripped closing odds
     needs_ml = (mkt == "moneyline" or bool(re.search(r"\b(?:ml|moneyline)\b", sel, flags=re.I)))
     needs_sp = (mkt == "spread")
-    needs_tot = (mkt in ("game total", "total") or bool(re.search(r"^(?:over|under)\s+\d", sel.strip(), flags=re.I)))
+    needs_tot = (mkt in ("game total", "total") or bool(re.search(r"\b(?:over|under)\s+\d+(?:\.\d+)?\b", sel, flags=re.I)) and not _classify_shadow_market(sel) == "Player Prop")
     if (
-        (needs_ml and f"{picked_side}_ml" not in closing)
-        or (needs_sp and f"{picked_side}_sp" not in closing)
+        (needs_ml and picked_side in ("home", "away") and f"{picked_side}_ml" not in closing)
+        or (needs_sp and picked_side in ("home", "away") and f"{picked_side}_sp" not in closing)
         or (needs_tot and "total" not in closing)
     ):
         extra_cl = _fetch_espn_closing_odds(matched_game.get("espn_path"), matched_game.get("event_id"), cache=closing_cache)
@@ -1729,25 +1728,28 @@ def _calc_shadow_clv_pct(play, matched_game, picked_side, closing_cache=None):
 
     if needs_ml and picked_side in ("home", "away"):
         c_ml = closing.get(f"{picked_side}_ml")
-        imp_cur = _american_to_implied_pct(play.get("odds"))
+        imp_cur = _american_to_implied_pct(odds_str)
         imp_cls = _american_to_implied_pct(c_ml)
         if imp_cur is not None and imp_cls is not None:
             clv = round(imp_cls - imp_cur, 1)
-            return f"{clv:+.1f}%"
-        return ""
+            c_fmt = str(c_ml).strip()
+            if c_fmt.isdigit():
+                c_fmt = f"+{c_fmt}"
+            return f"{clv:+.1f}%", c_fmt
+        return "", ""
 
     if needs_sp and picked_side in ("home", "away"):
-        m_sp = re.search(r"([+-]\d+(?:\.\d+)?)", sel)
+        sel_no_parens = re.sub(r"\([^)]*\)", "", sel)
+        m_sp = re.search(r"([+-]\d+(?:\.\d+)?)", sel_no_parens)
         c_sp_raw = closing.get(f"{picked_side}_sp")
         if m_sp and c_sp_raw is not None:
             try:
                 cur_sp = float(m_sp.group(1))
                 cls_sp = float(str(c_sp_raw).replace("+", "").strip())
-                # Better line than close = cur_sp > cls_sp (e.g. got -2.5, closed -4.5 => +2.0 pts => ~+5.0% implied prob edge)
                 clv = round((cur_sp - cls_sp) * 2.5, 1)
-                return f"{clv:+.1f}%"
+                return f"{clv:+.1f}%", f"{cls_sp:+g}"
             except Exception:
-                return ""
+                return "", ""
 
     if needs_tot:
         m_ou = re.search(r"\b(over|under)\s+(\d+(?:\.\d+)?)\b", sel, flags=re.I)
@@ -1757,13 +1759,25 @@ def _calc_shadow_clv_pct(play, matched_game, picked_side, closing_cache=None):
                 ou_side = m_ou.group(1).lower()
                 cur_tot = float(m_ou.group(2))
                 cls_tot = float(str(c_tot_raw).replace("+", "").strip())
-                # Over wants lower line than close (cls_tot - cur_tot); Under wants higher line than close (cur_tot - cls_tot)
                 pts_edge = (cls_tot - cur_tot) if ou_side == "over" else (cur_tot - cls_tot)
                 clv = round(pts_edge * 2.5, 1)
-                return f"{clv:+.1f}%"
+                return f"{clv:+.1f}%", f"O/U {cls_tot:g}"
             except Exception:
-                return ""
-    return ""
+                return "", ""
+    return "", ""
+
+
+def _calc_shadow_clv_pct(play, matched_game, picked_side, closing_cache=None):
+    """Computes CLV% string for a shadow-graded play via `_calc_closing_clv_with_label`."""
+    clv_str, _ = _calc_closing_clv_with_label(
+        play.get("selection"),
+        play.get("odds"),
+        play.get("market"),
+        matched_game,
+        picked_side,
+        closing_cache=closing_cache,
+    )
+    return clv_str
 
 
 def _extract_shadow_watchlist_plays(workbook, lookback_days=4, today_str=None):
@@ -2060,6 +2074,7 @@ def run_settlement(notify_telegram=True):
     col_sport = headers.index("Sport/League") if "Sport/League" in headers else None
     col_type = headers.index("Bet Type") if "Bet Type" in headers else None
     col_selections = headers.index("Selections / Legs")
+    col_odds = headers.index("Odds") if "Odds" in headers else None
     col_result = headers.index("Result")
     col_notes = headers.index("Notes / Game Script Analysis") if "Notes / Game Script Analysis" in headers else None
     col_tag = headers.index("Outcome / Edge Tag") if "Outcome / Edge Tag" in headers else None
@@ -2144,6 +2159,7 @@ def run_settlement(notify_telegram=True):
                 "sport": row[col_sport] if col_sport is not None else "",
                 "bet_type": row[col_type] if col_type is not None else "",
                 "selections": row[col_selections],
+                "odds": row[col_odds].strip() if (col_odds is not None and len(row) > col_odds) else "",
                 "notes": row[col_notes] if (col_notes is not None and len(row) > col_notes) else ""
             })
 
@@ -2153,6 +2169,8 @@ def run_settlement(notify_telegram=True):
     losses_cnt = 0
     pushes_cnt = 0
     final_games = []
+    real_clv_cache = {}
+    pending_by_row = {b["row_index"]: b for b in pending_bets}
 
     if not pending_bets:
         print("No pending bets found to settle. Checking remaining bet wager sync...", flush=True)
@@ -2183,7 +2201,20 @@ def run_settlement(notify_telegram=True):
                     existing_note = all_values[row_num - 1][col_notes] if len(all_values[row_num - 1]) > col_notes else ""
                     existing_note = re.sub(r"\s*\|\s*\[Settled:[^\]]*\]", "", existing_note).strip()
                     existing_note = re.sub(r"^\[Settled:[^\]]*\]\s*\|?\s*", "", existing_note).strip()
-                    updated_note = f"{existing_note} | [Settled: {note}]".strip(" |")
+                    clv_suffix = ""
+                    if "[CLV:" not in existing_note and s.get("matched_game"):
+                        b_meta = pending_by_row.get(row_num) or {}
+                        clv_val_s, close_lbl = _calc_closing_clv_with_label(
+                            b_meta.get("selections", ""),
+                            b_meta.get("odds", ""),
+                            "",
+                            s.get("matched_game"),
+                            s.get("picked_side"),
+                            closing_cache=real_clv_cache,
+                        )
+                        if clv_val_s and close_lbl:
+                            clv_suffix = f" | [CLV: {clv_val_s} | Close: {close_lbl}]"
+                    updated_note = f"{existing_note}{clv_suffix} | [Settled: {note}]".strip(" |")
                     sheet.update_cell(row_num, col_notes + 1, updated_note)
 
                 if col_tag is not None and edge_tag in ALLOWED_EDGE_TAGS:
