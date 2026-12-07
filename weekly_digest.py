@@ -130,20 +130,38 @@ def build_weekly_digest_message(data, shadow_rows=None, as_of_date=None):
     if best_market:
         lines.append(f"Best Market: {best_market}")
 
-    # Shadow Model vs. Placed comparison
+    # Shadow Model vs. Placed vs. Watchlist comparison
     sh = data.get("shadow_stats") or {}
     if int(sh.get("total") or 0) > 0:
         pl_b = sh.get("placed") or {}
         sk_b = sh.get("skipped") or {}
+        wl_b = sh.get("watchlist") or {}
+        clv_sfx = f" | CLV {float(sh['avg_clv']):+.1f}% ({sh.get('clv_count', 0)})" if sh.get("avg_clv") is not None else ""
         lines.append("")
         lines.append(
             f"🎯 Model Audit (All-Time Shadow): {sh.get('wins', 0)}W-{sh.get('losses', 0)}L "
-            f"({sh.get('win_pct', 0):.1f}%, {float(sh.get('flat_units', 0)):+.2f}U)"
+            f"({sh.get('win_pct', 0):.1f}%, {float(sh.get('flat_units', 0)):+.2f}U{clv_sfx})"
+        )
+        wl_txt = (
+            f" | Watchlist: {wl_b.get('wins', 0)}W-{wl_b.get('losses', 0)}L ({float(wl_b.get('flat_units', 0)):+.2f}U)"
+            if int(wl_b.get("total") or 0) > 0
+            else ""
         )
         lines.append(
             f"• Placed: {pl_b.get('wins', 0)}W-{pl_b.get('losses', 0)}L ({float(pl_b.get('flat_units', 0)):+.2f}U) | "
-            f"Skipped: {sk_b.get('wins', 0)}W-{sk_b.get('losses', 0)}L ({float(sk_b.get('flat_units', 0)):+.2f}U)"
+            f"Skipped: {sk_b.get('wins', 0)}W-{sk_b.get('losses', 0)}L ({float(sk_b.get('flat_units', 0)):+.2f}U){wl_txt}"
         )
+        sm_list = [s for s in (sh.get("by_sport_market") or []) if int(s.get("total") or 0) >= 3]
+        if sm_list:
+            best_sm = sm_list[0]
+            worst_sm = sm_list[-1]
+            lines.append(
+                f"• Top Shadow Edge: {best_sm['label']} ({best_sm['wins']}W-{best_sm['losses']}L, {best_sm['flat_units']:+.2f}U)"
+            )
+            if worst_sm["label"] != best_sm["label"]:
+                lines.append(
+                    f"• Weakest Shadow Leak: {worst_sm['label']} ({worst_sm['wins']}W-{worst_sm['losses']}L, {worst_sm['flat_units']:+.2f}U)"
+                )
 
     # Pillar Scorecard & Calibration Status
     if shadow_rows is None:
@@ -157,9 +175,18 @@ def build_weekly_digest_message(data, shadow_rows=None, as_of_date=None):
             top_p = active_p[:3]
             lines.append("Top Pillars:")
             for p in top_p:
+                p_clv = f", CLV {p['avg_clv']:+.1f}%" if p.get("avg_clv") is not None else ""
                 lines.append(
-                    f"• {p['label']}: {p['wins']}W-{p['losses']}L ({p['win_pct']:.1f}%, {p['flat_units']:+.2f}U, wt {p['weight']:.2f}x)"
+                    f"• {p['label']}: {p['wins']}W-{p['losses']}L ({p['win_pct']:.1f}%, {p['flat_units']:+.2f}U{p_clv}, wt {p['weight']:.2f}x)"
                 )
+            weak_p = [p for p in active_p[-2:] if p["flat_units"] < 0 and p not in top_p]
+            if weak_p:
+                lines.append("Downweighted / Watch Pillars:")
+                for p in weak_p:
+                    p_clv = f", CLV {p['avg_clv']:+.1f}%" if p.get("avg_clv") is not None else ""
+                    lines.append(
+                        f"• {p['label']}: {p['wins']}W-{p['losses']}L ({p['win_pct']:.1f}%, {p['flat_units']:+.2f}U{p_clv}, wt {p['weight']:.2f}x)"
+                    )
 
     return "\n".join(lines)
 

@@ -348,15 +348,32 @@ def fetch_final_scores(target_dates, pending_bets=None):
                     od0 = odds_arr[0]
                     ml_obj = od0.get("moneyline") or {}
                     sp_obj = od0.get("pointSpread") or {}
+                    tot_obj = od0.get("total") or {}
                     for sd in ("home", "away"):
                         c_ml = ((ml_obj.get(sd) or {}).get("close") or {}).get("odds")
+                        if c_ml is None:
+                            c_ml = (od0.get(f"{sd}TeamOdds") or {}).get("moneyLine")
                         c_sp = ((sp_obj.get(sd) or {}).get("close") or {}).get("line")
                         if c_ml is not None:
                             closing_odds[f"{sd}_ml"] = str(c_ml).strip()
                         if c_sp is not None:
                             closing_odds[f"{sd}_sp"] = str(c_sp).strip()
+                    if "home_sp" not in closing_odds and od0.get("spread") is not None:
+                        try:
+                            sp_f = float(od0["spread"])
+                            closing_odds["home_sp"] = f"{sp_f:+g}"
+                            closing_odds["away_sp"] = f"{-sp_f:+g}"
+                        except Exception:
+                            pass
+                    c_tot = ((tot_obj.get("over") or {}).get("close") or {}).get("line")
+                    if c_tot is None:
+                        c_tot = od0.get("overUnder")
+                    if c_tot is not None:
+                        closing_odds["total"] = str(c_tot).strip()
 
                 game_record = {
+                    "event_id": str(event_id or ""),
+                    "espn_path": path,
                     "league": league_name,
                     "date": d,
                     "game_date_est": game_date_est,
@@ -571,6 +588,8 @@ def _grade_straight_bet_deterministic(bet, final_games):
             "result": res,
             "edge_tag": tag,
             "verification_note": f"{score_str} (Total {tot} vs {side.title()} {line:g}).",
+            "matched_game": matched_game,
+            "picked_side": side,
         }
 
     if not picked_side:
@@ -1623,18 +1642,92 @@ def _american_to_implied_pct(odds_val):
     return (100.0 / (o + 100.0)) * 100.0
 
 
-def _calc_shadow_clv_pct(play, matched_game, picked_side):
+SHADOW_WATCHLIST_TAB_NAME = "Shadow Watchlist"
+
+
+def _fetch_espn_closing_odds(espn_path, event_id, cache=None):
     """
-    Computes Closing Line Value (CLV %) for a shadow-graded ML or Spread play against ESPN's
-    closing line on the completed game record. Returns formatted string like '+3.2%' or ''.
+    Fetches closing ML / Spread / Over-Under from ESPN's game summary `pickcenter` when
+    the completed scoreboard stripped `odds` after game end. Cached per (espn_path, event_id).
     """
-    if not matched_game or picked_side not in ("home", "away"):
+    if not espn_path or not event_id:
+        return {}
+    c_key = f"{espn_path}:{event_id}"
+    if cache is not None and c_key in cache:
+        return cache[c_key]
+    out = {}
+    try:
+        url = f"https://site.api.espn.com/apis/site/v2/sports/{espn_path}/summary?event={event_id}"
+        resp = requests.get(url, timeout=8)
+        if resp.status_code == 200:
+            pc_list = resp.json().get("pickcenter") or []
+            for pc in pc_list:
+                if not isinstance(pc, dict):
+                    continue
+                ml_obj = pc.get("moneyline") or {}
+                sp_obj = pc.get("pointSpread") or {}
+                tot_obj = pc.get("total") or {}
+                for sd in ("home", "away"):
+                    if f"{sd}_ml" not in out:
+                        c_ml = ((ml_obj.get(sd) or {}).get("close") or {}).get("odds")
+                        if c_ml is None:
+                            c_ml = (pc.get(f"{sd}TeamOdds") or {}).get("moneyLine")
+                        if c_ml is not None:
+                            out[f"{sd}_ml"] = str(c_ml).strip()
+                    if f"{sd}_sp" not in out:
+                        c_sp = ((sp_obj.get(sd) or {}).get("close") or {}).get("line")
+                        if c_sp is not None:
+                            out[f"{sd}_sp"] = str(c_sp).strip()
+                if "home_sp" not in out and pc.get("spread") is not None:
+                    try:
+                        sp_f = float(pc["spread"])
+                        out["home_sp"] = f"{sp_f:+g}"
+                        out["away_sp"] = f"{-sp_f:+g}"
+                    except Exception:
+                        pass
+                if "total" not in out:
+                    c_tot = ((tot_obj.get("over") or {}).get("close") or {}).get("line")
+                    if c_tot is None:
+                        c_tot = pc.get("overUnder")
+                    if c_tot is not None:
+                        out["total"] = str(c_tot).strip()
+                if "home_ml" in out and "home_sp" in out and "total" in out:
+                    break
+    except Exception:
+        pass
+    if cache is not None:
+        cache[c_key] = out
+    return out
+
+
+def _calc_shadow_clv_pct(play, matched_game, picked_side, closing_cache=None):
+    """
+    Computes Closing Line Value (CLV %) for a shadow-graded ML, Spread, or Game Total play
+    against ESPN's closing line (scoreboard odds or summary pickcenter fallback).
+    Returns formatted string like '+3.2%' or ''.
+    """
+    if not matched_game:
         return ""
-    closing = matched_game.get("closing_odds") or {}
+    closing = dict(matched_game.get("closing_odds") or {})
     sel = str(play.get("selection") or "")
     mkt = str(play.get("market") or "").lower()
 
-    if mkt == "moneyline" or re.search(r"\b(?:ml|moneyline)\b", sel, flags=re.I):
+    # Fall back to ESPN game summary `pickcenter` when completed scoreboard stripped closing odds
+    needs_ml = (mkt == "moneyline" or bool(re.search(r"\b(?:ml|moneyline)\b", sel, flags=re.I)))
+    needs_sp = (mkt == "spread")
+    needs_tot = (mkt in ("game total", "total") or bool(re.search(r"^(?:over|under)\s+\d", sel.strip(), flags=re.I)))
+    if (
+        (needs_ml and f"{picked_side}_ml" not in closing)
+        or (needs_sp and f"{picked_side}_sp" not in closing)
+        or (needs_tot and "total" not in closing)
+    ):
+        extra_cl = _fetch_espn_closing_odds(matched_game.get("espn_path"), matched_game.get("event_id"), cache=closing_cache)
+        for k, v in extra_cl.items():
+            closing.setdefault(k, v)
+        if extra_cl:
+            matched_game["closing_odds"] = closing
+
+    if needs_ml and picked_side in ("home", "away"):
         c_ml = closing.get(f"{picked_side}_ml")
         imp_cur = _american_to_implied_pct(play.get("odds"))
         imp_cls = _american_to_implied_pct(c_ml)
@@ -1643,7 +1736,7 @@ def _calc_shadow_clv_pct(play, matched_game, picked_side):
             return f"{clv:+.1f}%"
         return ""
 
-    if mkt == "spread":
+    if needs_sp and picked_side in ("home", "away"):
         m_sp = re.search(r"([+-]\d+(?:\.\d+)?)", sel)
         c_sp_raw = closing.get(f"{picked_side}_sp")
         if m_sp and c_sp_raw is not None:
@@ -1655,7 +1748,84 @@ def _calc_shadow_clv_pct(play, matched_game, picked_side):
                 return f"{clv:+.1f}%"
             except Exception:
                 return ""
+
+    if needs_tot:
+        m_ou = re.search(r"\b(over|under)\s+(\d+(?:\.\d+)?)\b", sel, flags=re.I)
+        c_tot_raw = closing.get("total")
+        if m_ou and c_tot_raw is not None:
+            try:
+                ou_side = m_ou.group(1).lower()
+                cur_tot = float(m_ou.group(2))
+                cls_tot = float(str(c_tot_raw).replace("+", "").strip())
+                # Over wants lower line than close (cls_tot - cur_tot); Under wants higher line than close (cur_tot - cls_tot)
+                pts_edge = (cls_tot - cur_tot) if ou_side == "over" else (cur_tot - cls_tot)
+                clv = round(pts_edge * 2.5, 1)
+                return f"{clv:+.1f}%"
+            except Exception:
+                return ""
     return ""
+
+
+def _extract_shadow_watchlist_plays(workbook, lookback_days=4, today_str=None):
+    """
+    Reads pending shadow-only candidates from the 'Shadow Watchlist' tab over the last `lookback_days`
+    so near-miss (60-77%), cap-overflow, and filtered control plays are shadow-graded for learning.
+    """
+    if not today_str:
+        today_str = datetime.now(timezone(timedelta(hours=-5))).strftime("%Y-%m-%d")
+    try:
+        today_dt = datetime.strptime(today_str, "%Y-%m-%d").date()
+    except Exception:
+        today_dt = datetime.now(timezone(timedelta(hours=-5))).date()
+    cutoff_dt = today_dt - timedelta(days=max(1, int(lookback_days)))
+
+    try:
+        ws = workbook.worksheet(SHADOW_WATCHLIST_TAB_NAME)
+        rows = ws.get_all_values()
+    except Exception:
+        return []
+
+    plays_by_key = {}
+    for r in rows[1:]:
+        if len(r) < 6:
+            continue
+        row_date = str(r[0] or "").strip()
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", row_date):
+            continue
+        try:
+            rd = datetime.strptime(row_date, "%Y-%m-%d").date()
+        except Exception:
+            continue
+        if rd < cutoff_dt or rd > today_dt:
+            continue
+        sport = _canonical_sport(r[1]) if len(r) > 1 else "OTHER"
+        market = str(r[2] or "").strip() or _classify_shadow_market(r[3])
+        sel_clean = str(r[3] or "").strip()
+        odds = str(r[4] or "-110").strip()
+        try:
+            conf_pct = int(round(float(str(r[5]).replace("%", "").strip())))
+        except Exception:
+            conf_pct = ""
+        pillars = str(r[6] or "").strip() if len(r) > 6 else ""
+        matchup = str(r[7] or "").strip() if len(r) > 7 else ""
+        source = str(r[8] or "Watchlist").strip() if len(r) > 8 else "Watchlist"
+        if not sel_clean:
+            continue
+        dkey = _shadow_dedup_key(row_date, sel_clean, market)
+        full_sel = f"{matchup} — {sel_clean}" if matchup and matchup.lower() not in sel_clean.lower() else sel_clean
+        plays_by_key[dkey] = {
+            "date": row_date,
+            "sport": sport or "OTHER",
+            "market": market,
+            "selection": sel_clean,
+            "full_selection": full_sel,
+            "odds": odds,
+            "confidence_pct": conf_pct,
+            "pillars": f"[{source}] {pillars}".strip() if source and source not in pillars else pillars,
+            "dedup_key": dkey,
+            "is_watchlist": True,
+        }
+    return list(plays_by_key.values())
 
 
 def _was_curated_play_placed(play, tracker_entries):
@@ -1684,25 +1854,38 @@ def _was_curated_play_placed(play, tracker_entries):
 
 def run_shadow_grading(workbook, tracker_all_values=None, existing_final_games=None, lookback_days=4):
     """
-    Deterministically shadow-grades all curated plays (both Placed and Skipped) from the last
-    `lookback_days` in Curator Feed against completed ESPN games + boxscores, persisting unique
-    graded rows to the 'Shadow Grading Log' worksheet tab.
+    Deterministically shadow-grades all curated plays (Placed / Skipped) from 'Curator Feed'
+    AND near-miss / control plays (Watchlist) from 'Shadow Watchlist' over the last `lookback_days`
+    against completed ESPN games + boxscores + closing odds (CLV%), persisting unique graded rows
+    to the 'Shadow Grading Log' worksheet tab.
     """
     est_now = datetime.now(timezone(timedelta(hours=-5)))
     today_str = est_now.strftime("%Y-%m-%d")
     graded_at_str = est_now.strftime("%Y-%m-%d %I:%M %p EST")
 
+    curated_plays = []
     try:
         feed_ws = workbook.worksheet(FEED_TAB_NAME)
         feed_vals = feed_ws.get_all_values()
+        curated_plays = _extract_curated_plays_from_feed(feed_vals, lookback_days=lookback_days, today_str=today_str)
     except Exception as exc:
         print(f"Shadow Grading: Could not open {FEED_TAB_NAME}: {exc}", flush=True)
-        return {"graded_count": 0, "placed_count": 0, "skipped_count": 0, "wins": 0, "losses": 0, "pushes": 0}
 
-    curated_plays = _extract_curated_plays_from_feed(feed_vals, lookback_days=lookback_days, today_str=today_str)
-    if not curated_plays:
-        print("Shadow Grading: No curated plays found in lookback window.", flush=True)
-        return {"graded_count": 0, "placed_count": 0, "skipped_count": 0, "wins": 0, "losses": 0, "pushes": 0}
+    watchlist_plays = _extract_shadow_watchlist_plays(workbook, lookback_days=lookback_days, today_str=today_str)
+
+    # Merge Curated Feed (takes priority) + Shadow Watchlist (deduplicated)
+    merged_by_key = {}
+    for p in curated_plays:
+        p["is_watchlist"] = False
+        merged_by_key[p["dedup_key"]] = p
+    for wp in watchlist_plays:
+        if wp["dedup_key"] not in merged_by_key:
+            merged_by_key[wp["dedup_key"]] = wp
+
+    all_candidates = list(merged_by_key.values())
+    if not all_candidates:
+        print("Shadow Grading: No curated or watchlist plays found in lookback window.", flush=True)
+        return {"graded_count": 0, "placed_count": 0, "skipped_count": 0, "watchlist_count": 0, "wins": 0, "losses": 0, "pushes": 0}
 
     shadow_ws = _get_or_create_shadow_sheet(workbook)
     shadow_rows = shadow_ws.get_all_values()
@@ -1712,10 +1895,10 @@ def run_shadow_grading(workbook, tracker_all_values=None, existing_final_games=N
             mkt = str(r[2]).strip() if len(r) > 2 else ""
             existing_keys.add(_shadow_dedup_key(r[0], r[3], mkt or None))
 
-    ungraded = [p for p in curated_plays if p["dedup_key"] not in existing_keys]
+    ungraded = [p for p in all_candidates if p["dedup_key"] not in existing_keys]
     if not ungraded:
-        print("Shadow Grading: All recent curated plays are already shadow-graded.", flush=True)
-        return {"graded_count": 0, "placed_count": 0, "skipped_count": 0, "wins": 0, "losses": 0, "pushes": 0}
+        print("Shadow Grading: All recent curated & watchlist plays are already shadow-graded.", flush=True)
+        return {"graded_count": 0, "placed_count": 0, "skipped_count": 0, "watchlist_count": 0, "wins": 0, "losses": 0, "pushes": 0}
 
     # Build normalized tracker index for Placed vs Skipped detection
     if tracker_all_values is None:
@@ -1760,13 +1943,18 @@ def run_shadow_grading(workbook, tracker_all_values=None, existing_final_games=N
     combined_games = list(existing_final_games or []) + fetched_games
 
     new_rows = []
+    seen_new_keys = set()
+    closing_cache = {}
     placed_cnt = 0
     skipped_cnt = 0
+    watchlist_cnt = 0
     wins_cnt = 0
     losses_cnt = 0
     pushes_cnt = 0
 
     for p, bet_obj in zip(ungraded, shadow_bet_objs):
+        if p["dedup_key"] in seen_new_keys:
+            continue
         # Strictly scope candidate games to this play's date (plus next UTC day) so unplayed games never match earlier days
         d_clean = p["date"].replace("-", "")
         valid_dates = set()
@@ -1786,12 +1974,17 @@ def run_shadow_grading(workbook, tracker_all_values=None, existing_final_games=N
         res = graded.get("result", "").strip()
         if res not in ("Won", "Lost", "Push"):
             continue
-        execution = "Placed" if _was_curated_play_placed(p, tracker_entries) else "Skipped"
+        if p.get("is_watchlist"):
+            execution = "Placed" if _was_curated_play_placed(p, tracker_entries) else "Watchlist"
+        else:
+            execution = "Placed" if _was_curated_play_placed(p, tracker_entries) else "Skipped"
         flat_pl = _calc_flat_unit_pl(res, p["odds"])
-        clv_str = _calc_shadow_clv_pct(p, graded.get("matched_game"), graded.get("picked_side"))
+        clv_str = _calc_shadow_clv_pct(p, graded.get("matched_game"), graded.get("picked_side"), closing_cache=closing_cache)
 
         if execution == "Placed":
             placed_cnt += 1
+        elif execution == "Watchlist":
+            watchlist_cnt += 1
         else:
             skipped_cnt += 1
         if res == "Won":
@@ -1801,6 +1994,7 @@ def run_shadow_grading(workbook, tracker_all_values=None, existing_final_games=N
         else:
             pushes_cnt += 1
 
+        seen_new_keys.add(p["dedup_key"])
         new_rows.append([
             p["date"],
             p["sport"],
@@ -1820,17 +2014,18 @@ def run_shadow_grading(workbook, tracker_all_values=None, existing_final_games=N
     if new_rows:
         shadow_ws.append_rows(new_rows, value_input_option="USER_ENTERED")
         print(
-            f"Shadow Grading: Logged {len(new_rows)} curated play(s) "
-            f"({wins_cnt}W-{losses_cnt}L-{pushes_cnt}P | {placed_cnt} Placed, {skipped_cnt} Skipped).",
+            f"Shadow Grading: Logged {len(new_rows)} shadow play(s) "
+            f"({wins_cnt}W-{losses_cnt}L-{pushes_cnt}P | {placed_cnt} Placed, {skipped_cnt} Skipped, {watchlist_cnt} Watchlist).",
             flush=True,
         )
     else:
-        print(f"Shadow Grading: Checked {len(ungraded)} ungraded play(s); none completed/gradable yet.", flush=True)
+        print(f"Shadow Grading: Checked {len(ungraded)} ungraded shadow play(s); none completed/gradable yet.", flush=True)
 
     return {
         "graded_count": len(new_rows),
         "placed_count": placed_cnt,
         "skipped_count": skipped_cnt,
+        "watchlist_count": watchlist_cnt,
         "wins": wins_cnt,
         "losses": losses_cnt,
         "pushes": pushes_cnt,

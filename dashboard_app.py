@@ -159,8 +159,9 @@ def _read_intel_quant_lines(creds, today_str=None):
 
 def _read_shadow_stats(sh):
     """
-    Reads the 'Shadow Grading Log' worksheet (if present) and aggregates model accuracy
-    across All Curated Plays, Placed vs. Skipped, Market splits, and Confidence Tiers.
+    Reads the 'Shadow Grading Log' worksheet (if present) and aggregates deduplicated model accuracy
+    across All Shadow Plays, Curated (Placed/Skipped) vs. Watchlist (Near-Miss/Control), Market splits,
+    Sport x Market splits, Confidence Tiers, and Closing Line Value (CLV%).
     """
     empty_bucket = lambda: {"total": 0, "wins": 0, "losses": 0, "pushes": 0, "win_pct": 0.0, "flat_units": 0.0, "flat_roi": 0.0}
     default_out = {
@@ -171,19 +172,27 @@ def _read_shadow_stats(sh):
         "win_pct": 0.0,
         "flat_units": 0.0,
         "flat_roi": 0.0,
+        "avg_clv": None,
+        "clv_count": 0,
+        "curated": empty_bucket(),
         "placed": empty_bucket(),
         "skipped": empty_bucket(),
+        "watchlist": empty_bucket(),
         "by_market": {
             "Moneyline": empty_bucket(),
             "Spread": empty_bucket(),
             "Player Prop": empty_bucket(),
+            "Game Total": empty_bucket(),
             "Other": empty_bucket(),
         },
         "by_tier": [
             {"label": "Tier 1 (88-99%)", **empty_bucket()},
             {"label": "Tier 2 (78-87%)", **empty_bucket()},
             {"label": "Tier 3 (68-77%)", **empty_bucket()},
+            {"label": "Watch (<68%)", **empty_bucket()},
         ],
+        "by_sport": [],
+        "by_sport_market": [],
         "recent": [],
     }
     try:
@@ -194,6 +203,8 @@ def _read_shadow_stats(sh):
 
     if not rows or len(rows) < 2:
         return default_out
+
+    dedup_rows = quant_signals._dedup_shadow_rows(rows[1:])
 
     def _acc(bucket, res_l, flat_pl):
         bucket["total"] += 1
@@ -210,10 +221,9 @@ def _read_shadow_stats(sh):
         bucket["win_pct"] = round((bucket["wins"] / dec) * 100.0, 1) if dec > 0 else 0.0
         bucket["flat_roi"] = round((bucket["flat_units"] / dec) * 100.0, 1) if dec > 0 else 0.0
 
+    clv_vals = []
     parsed_rows = []
-    for r in rows[1:]:
-        if len(r) < 9:
-            continue
+    for r in dedup_rows:
         dt = str(r[0]).strip()
         sp = _normalize_sport(r[1]) if len(r) > 1 else ""
         mkt = str(r[2]).strip() if len(r) > 2 else "Other"
@@ -227,18 +237,29 @@ def _read_shadow_stats(sh):
         flat_pl = _parse_num(r[9]) if len(r) > 9 else 0.0
         score_note = str(r[10]).strip() if len(r) > 10 else ""
         graded_at = str(r[11]).strip() if len(r) > 11 else ""
+        clv_val = quant_signals._parse_shadow_clv(r)
 
         res_l = res.lower()
         if res_l not in ("won", "lost", "push"):
             continue
+        if clv_val is not None:
+            clv_vals.append(clv_val)
 
         _acc(default_out, res_l, flat_pl)
-        if execution.lower() == "placed":
+        ex_l = execution.lower()
+        if ex_l == "placed":
             _acc(default_out["placed"], res_l, flat_pl)
+            _acc(default_out["curated"], res_l, flat_pl)
+            ex_norm = "Placed"
+        elif ex_l == "watchlist":
+            _acc(default_out["watchlist"], res_l, flat_pl)
+            ex_norm = "Watchlist"
         else:
             _acc(default_out["skipped"], res_l, flat_pl)
+            _acc(default_out["curated"], res_l, flat_pl)
+            ex_norm = "Skipped"
 
-        mkt_key = mkt if mkt in ("Moneyline", "Spread", "Player Prop") else "Other"
+        mkt_key = mkt if mkt in ("Moneyline", "Spread", "Player Prop", "Game Total") else "Other"
         _acc(default_out["by_market"][mkt_key], res_l, flat_pl)
 
         if conf_pct is not None:
@@ -248,6 +269,8 @@ def _read_shadow_stats(sh):
                 _acc(default_out["by_tier"][1], res_l, flat_pl)
             elif conf_pct >= 68:
                 _acc(default_out["by_tier"][2], res_l, flat_pl)
+            else:
+                _acc(default_out["by_tier"][3], res_l, flat_pl)
 
         parsed_rows.append({
             "date": dt,
@@ -257,29 +280,41 @@ def _read_shadow_stats(sh):
             "odds": odds,
             "confidence_pct": conf_pct,
             "pillars": pillars,
-            "execution": "Placed" if execution.lower() == "placed" else "Skipped",
+            "execution": ex_norm,
             "result": res,
             "flat_pl": round(flat_pl, 2),
+            "clv": clv_val,
             "score_note": score_note,
             "graded_at": graded_at,
         })
 
     _finalize(default_out)
+    _finalize(default_out["curated"])
     _finalize(default_out["placed"])
     _finalize(default_out["skipped"])
+    _finalize(default_out["watchlist"])
     for bk in default_out["by_market"].values():
         _finalize(bk)
     for tb in default_out["by_tier"]:
         _finalize(tb)
+    if clv_vals:
+        default_out["avg_clv"] = round(sum(clv_vals) / len(clv_vals), 1)
+        default_out["clv_count"] = len(clv_vals)
 
-    # Newest first, cap at 30 recent shadow plays for crisp mobile rendering
+    # Newest first, cap at 40 recent shadow plays for crisp mobile rendering
     parsed_rows.reverse()
     parsed_rows.sort(key=lambda x: x["date"], reverse=True)
-    default_out["recent"] = parsed_rows[:30]
+    default_out["recent"] = parsed_rows[:40]
     try:
-        default_out["pillar_scorecard"] = quant_signals.compute_pillar_scorecard_from_rows(rows[1:])
+        default_out["pillar_scorecard"] = quant_signals.compute_pillar_scorecard_from_rows(dedup_rows)
     except Exception:
         default_out["pillar_scorecard"] = {"total_graded": 0, "min_total_graded": 25, "min_pillar_n": 8, "is_active": False, "note": "", "pillars": []}
+    try:
+        sm = quant_signals.compute_sport_market_scorecard_from_rows(dedup_rows)
+        default_out["by_sport"] = sm.get("by_sport") or []
+        default_out["by_sport_market"] = sm.get("by_sport_market") or []
+    except Exception:
+        pass
     return default_out
 
 
@@ -3611,21 +3646,25 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       document.getElementById("graded-modal-title").textContent = titles[which] || "Bet History by Day";
 
       if (which === "shadow") {
-        const sh = (currentData && currentData.shadow_stats) || { total: 0, wins: 0, losses: 0, pushes: 0, win_pct: 0, flat_units: 0, flat_roi: 0, placed: {}, skipped: {}, by_tier: [], recent: [] };
+        const sh = (currentData && currentData.shadow_stats) || { total: 0, wins: 0, losses: 0, pushes: 0, win_pct: 0, flat_units: 0, flat_roi: 0, curated: {}, placed: {}, skipped: {}, watchlist: {}, by_tier: [], by_sport: [], by_sport_market: [], recent: [] };
         const splitEl = document.getElementById("graded-modal-splits");
         const listEl = document.getElementById("graded-modal-list");
         const uSign = Number(sh.flat_units || 0) >= 0 ? "+" : "";
         const rSign = Number(sh.flat_roi || 0) >= 0 ? "+" : "";
         const uCls = Number(sh.flat_units || 0) >= 0 ? "pos" : "neg";
+        const clvBadge = (sh.avg_clv != null && (sh.clv_count || 0) > 0)
+          ? `<span>Avg CLV: <span class="${Number(sh.avg_clv) >= 0 ? "pos" : "neg"}">${Number(sh.avg_clv) >= 0 ? "+" : ""}${Number(sh.avg_clv).toFixed(1)}% (${sh.clv_count})</span></span>`
+          : "";
 
         document.getElementById("graded-modal-summary").innerHTML =
           `<span class="pill pill-blue">${sh.total || 0} Shadow Graded</span>` +
           `<span>Model: <strong>${sh.wins || 0}W - ${sh.losses || 0}L${sh.pushes ? ` - ${sh.pushes}P` : ""} (${sh.win_pct || 0}%)</strong></span>` +
-          `<span>Flat 1U: <span class="${uCls}">${uSign}${Number(sh.flat_units || 0).toFixed(2)}U (${rSign}${sh.flat_roi || 0}%)</span></span>`;
+          `<span>Flat 1U: <span class="${uCls}">${uSign}${Number(sh.flat_units || 0).toFixed(2)}U (${rSign}${sh.flat_roi || 0}%)</span></span>` +
+          clvBadge;
 
         if (!sh.total) {
           if (splitEl) splitEl.innerHTML = "";
-          listEl.innerHTML = `<div class="bet-item" style="font-size:0.84rem;color:var(--muted);line-height:1.5;">Shadow grading runs automatically as curated games finish on ESPN. Both placed and skipped curated plays are tracked here at flat 1U so you can measure raw model accuracy vs. your execution.</div>`;
+          listEl.innerHTML = `<div class="bet-item" style="font-size:0.84rem;color:var(--muted);line-height:1.5;">Shadow grading runs automatically as curated &amp; watchlist games finish on ESPN. Placed, Skipped, and Near-Miss Watchlist plays are tracked at flat 1U + CLV% so the model learns what works without risking real cash.</div>`;
           return;
         }
 
@@ -3634,33 +3673,56 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           const wp = Number(bk.win_pct || 0);
           const fu = Number(bk.flat_units || 0);
           const cls = fu >= 0 ? "pos" : "neg";
+          const clvSub = (bk.avg_clv != null && (bk.clv_n || 0) > 0)
+            ? ` • CLV ${Number(bk.avg_clv) >= 0 ? "+" : ""}${Number(bk.avg_clv).toFixed(1)}%`
+            : "";
           return `
             <div class="mkt-split-cell">
               <div class="mkt-split-lbl">${esc(lbl)}</div>
               <div style="font-weight:800;">${w}W-${l}L <span style="color:var(--muted);font-weight:600;">(${wp}%)</span></div>
-              <div class="${cls}" style="font-size:0.72rem;margin-top:2px;">${fu >= 0 ? "+" : ""}${fu.toFixed(2)}U</div>
+              <div class="${cls}" style="font-size:0.72rem;margin-top:2px;">${fu >= 0 ? "+" : ""}${fu.toFixed(2)}U${esc(clvSub)}</div>
             </div>
           `;
         };
         if (splitEl) {
-          const execHtml = `<div class="mkt-split-strip">${[
-            fmtCell("All Curated", sh),
+          const curBk = (sh.curated && (sh.curated.total || 0) > 0) ? sh.curated : sh;
+          const execCells = [
+            fmtCell("Curated 78%+", curBk),
             fmtCell("Placed", sh.placed || {}),
             fmtCell("Skipped", sh.skipped || {}),
-          ].join("")}</div>`;
+          ];
+          if (sh.watchlist && (sh.watchlist.total || 0) > 0) {
+            execCells.push(fmtCell("Watchlist", sh.watchlist));
+          }
+          const execHtml = `<div class="mkt-split-strip">${execCells.join("")}</div>`;
           const tiers = (sh.by_tier || []).filter(t => (t.total || 0) > 0);
           const tierHtml = tiers.length
-            ? `<div class="mkt-split-strip" style="margin-top:-2px;">${(sh.by_tier || []).map(t => fmtCell(t.label, t)).join("")}</div>`
+            ? `<div class="mkt-split-strip" style="margin-top:-2px;">${tiers.map(t => fmtCell(t.label, t)).join("")}</div>`
             : "";
-          splitEl.innerHTML = execHtml + tierHtml;
+          const sports = (sh.by_sport || []).filter(s => (s.total || 0) >= 2).slice(0, 6);
+          const sportHtml = sports.length
+            ? `<div class="mkt-split-strip" style="margin-top:-2px;">${sports.map(s => fmtCell(s.label, s)).join("")}</div>`
+            : "";
+          const smList = (sh.by_sport_market || []).filter(s => (s.total || 0) >= 3);
+          const smPicks = smList.length > 4
+            ? [...smList.slice(0, 2), ...smList.slice(-2)]
+            : smList;
+          const smHtml = smPicks.length
+            ? `<div class="mkt-split-strip" style="margin-top:-2px;">${smPicks.map(s => fmtCell(s.label, s)).join("")}</div>`
+            : "";
+          splitEl.innerHTML = execHtml + tierHtml + sportHtml + smHtml;
         }
 
         const recent = sh.recent || [];
         listEl.innerHTML = `<div class="bet-list">${recent.map(p => {
           const rl = String(p.result || "").toLowerCase();
           const rClass = rl === "won" ? "pill-green" : (rl === "push" ? "pill-amber" : "pill-red");
-          const exClass = p.execution === "Placed" ? "pill-green" : "pill-blue";
+          const exL = String(p.execution || "Skipped").toLowerCase();
+          const exClass = exL === "placed" ? "pill-green" : (exL === "watchlist" ? "pill-amber" : "pill-blue");
           const fu = Number(p.flat_pl || 0);
+          const clvPill = (p.clv != null && !isNaN(Number(p.clv)))
+            ? `<span class="pill ${Number(p.clv) >= 0 ? "pill-green" : "pill-red"}">CLV ${Number(p.clv) >= 0 ? "+" : ""}${Number(p.clv).toFixed(1)}%</span>`
+            : "";
           const metaParts = [];
           if (p.date) metaParts.push(esc(p.date));
           if (p.sport) metaParts.push(esc(normalizeSport(p.sport)));
@@ -3672,6 +3734,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 <div class="bet-title">${esc(p.selection)}${p.odds ? ` (${esc(p.odds)})` : ""}</div>
                 <div style="display:flex;gap:5px;align-items:center;flex-wrap:wrap;">
                   <span class="pill ${exClass}">${esc((p.execution || "Skipped").toUpperCase())}</span>
+                  ${clvPill}
                   <span class="pill ${rClass}">${esc((p.result || "").toUpperCase())} (${fu >= 0 ? "+" : ""}${fu.toFixed(2)}U)</span>
                 </div>
               </div>
