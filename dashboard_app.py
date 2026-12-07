@@ -2174,7 +2174,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <span style="color:var(--muted);font-weight:600;">Half-Kelly Sizing</span>
             <div style="display:flex;align-items:center;gap:6px;">
               <label for="f-conf" style="color:var(--muted);font-size:0.74rem;">Confidence</label>
-              <select id="f-conf" class="kelly-conf-sel" onchange="updatePayoutPreview()">
+              <select id="f-conf" class="kelly-conf-sel" onchange="onManualConfChange()">
                 <option value="78">78%</option>
                 <option value="80">80%</option>
                 <option value="82" selected>82%</option>
@@ -2817,6 +2817,21 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         suffix = " " + parenMatch[1];
         core = core.slice(0, parenMatch.index).trim();
       }
+      // Match Player Prop Over/Under with trailing stat label (e.g. "Immanuel Quickley Over 2.5 3PM")
+      const propMatch = core.match(/\s+(Over|Under)\s+(\d+(?:\.\d+)?)\s+([A-Za-z0-9][A-Za-z0-9\s,&./+-]*)$/i);
+      if (propMatch) {
+        const dir = /^u/i.test(propMatch[1]) ? "Under" : "Over";
+        const val = parseFloat(propMatch[2]);
+        const statTail = propMatch[3].trim();
+        return {
+          base: core.slice(0, propMatch.index).trim(),
+          kind: "prop",
+          dir,
+          num: val,
+          token: `${dir} ${formatHalfNum(val)}`,
+          suffix: ` ${statTail}${suffix}`,
+        };
+      }
       // Match Over/Under total at end of core
       const ouMatch = core.match(/\s+(Over|Under|O|U)\s*(\d+(?:\.\d+)?)\s*$/i);
       if (ouMatch) {
@@ -2903,6 +2918,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         selInput.value = `${base} ${newToken}${parts.suffix}`.trim();
       }
       syncLineControlsFromSel();
+      updatePayoutPreview();
     }
 
     function applyLineFromSelect() {
@@ -2915,7 +2931,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const selInput = document.getElementById("f-sel");
       if (!selInput) return;
       const parts = parseSelectionParts(selInput.value);
-      if (parts.kind === "total" && parts.num != null) {
+      if ((parts.kind === "total" || parts.kind === "prop") && parts.num != null) {
         const nextVal = Math.max(0.5, Math.round((parts.num + delta) * 2) / 2);
         setSelectionLine(`${parts.dir} ${formatHalfNum(nextVal)}`);
         return;
@@ -2926,6 +2942,60 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
       const nextSpread = Math.round((cur + delta) * 2) / 2;
       setSelectionLine(formatSpreadToken(nextSpread));
+    }
+
+    function americanToImpliedJs(oddsNum) {
+      const o = Number(oddsNum);
+      if (!o || isNaN(o)) return 0;
+      return o < 0 ? Math.abs(o) / (Math.abs(o) + 100) : 100 / (o + 100);
+    }
+
+    function evaluateHardRockEdgeShift(ref, curSel, curOdds) {
+      if (!ref || ref.origConf == null || isNaN(ref.origConf)) return null;
+      const origConf = Number(ref.origConf);
+      const curParts = parseSelectionParts(curSel || "");
+      const origParts = ref.origParts || parseSelectionParts(ref.origSel || "");
+
+      let impDeltaPct = 0;
+      if (ref.origOdds && !isNaN(ref.origOdds) && curOdds && !isNaN(curOdds)) {
+        impDeltaPct = (americanToImpliedJs(curOdds) - americanToImpliedJs(ref.origOdds)) * 100;
+      }
+      const juicePts = impDeltaPct * 2.2;
+
+      let worseUnits = 0;
+      let linePts = 0;
+      if (origParts.num != null && curParts.num != null) {
+        if (origParts.kind === "spread" && curParts.kind === "spread") {
+          worseUnits = origParts.num - curParts.num;
+          linePts = worseUnits * 6.0;
+        } else if (origParts.kind === "total" && curParts.kind === "total" && origParts.dir === curParts.dir) {
+          worseUnits = origParts.dir === "Over" ? (curParts.num - origParts.num) : (origParts.num - curParts.num);
+          const spU = normalizeSport(ref.sport || "").toUpperCase();
+          const isLowTot = spU === "NHL" || spU === "EPL" || spU === "UCL" || spU === "LALIGA" || origParts.num <= 10;
+          linePts = worseUnits * (isLowTot ? 10.0 : 6.0);
+        } else if (origParts.kind === "prop" && curParts.kind === "prop" && origParts.dir === curParts.dir) {
+          worseUnits = origParts.dir === "Over" ? (curParts.num - origParts.num) : (origParts.num - curParts.num);
+          linePts = worseUnits * (origParts.num <= 5.5 ? 8.0 : 4.0);
+        }
+      }
+
+      const rawDelta = -(juicePts + linePts);
+      const cappedDelta = Math.min(4.0, rawDelta);
+      const adjConf = Math.max(25, Math.min(99, Math.round(origConf + cappedDelta)));
+      return {
+        origConf: Math.round(origConf),
+        adjConf,
+        deltaConf: adjConf - Math.round(origConf),
+        impDeltaPct: Math.round(impDeltaPct * 10) / 10,
+        worseUnits: Math.round(worseUnits * 10) / 10,
+        isPass: adjConf < 78,
+        movedWorse: adjConf < Math.round(origConf),
+      };
+    }
+
+    function onManualConfChange() {
+      window.__activeCuratedRef = null;
+      updatePayoutPreview();
     }
 
     let lastRecommendedKellyStake = 0;
@@ -2988,7 +3058,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
       document.getElementById("f-payout-preview").textContent = fmtMoney(payout);
 
-      // Live Half-Kelly Stake Recommendation
+      // Live Hard Rock Bet Edge Verifier + Half-Kelly Stake Recommendation
       const confEl = document.getElementById("f-conf");
       const recEl = document.getElementById("f-kelly-rec");
       const metaEl = document.getElementById("f-kelly-meta");
@@ -2996,28 +3066,55 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const warnEl = document.getElementById("f-odds-warn");
       const selTxt = (document.getElementById("f-sel") && document.getElementById("f-sel").value) || "";
       const spTxt = (document.getElementById("f-sport") && document.getElementById("f-sport").value) || "";
+      const edgeCheck = window.__activeCuratedRef
+        ? evaluateHardRockEdgeShift(window.__activeCuratedRef, selTxt, odds)
+        : null;
 
       if (recEl && !isNaN(odds) && odds !== 0) {
-        const confVal = confEl ? parseInt(confEl.value || "82", 10) : 82;
-        const hk = computeManualHalfKelly(odds, confVal, selTxt, spTxt);
-        lastRecommendedKellyStake = hk.stake;
-        if (hk.stake >= hk.minStake) {
-          recEl.textContent = `Rec: ${fmtMoney(hk.stake)} (${hk.units.toFixed(1)}U)`;
-          recEl.style.color = "#34d399";
-          if (applyBtn) applyBtn.style.display = "inline-block";
-        } else {
-          recEl.textContent = `Rec: Pass (<${fmtMoney(hk.minStake)} min edge or cash cap)`;
-          recEl.style.color = "#fbbf24";
+        const confVal = edgeCheck ? edgeCheck.adjConf : (confEl ? parseInt(confEl.value || "82", 10) : 82);
+        if (edgeCheck && edgeCheck.isPass) {
+          lastRecommendedKellyStake = 0;
+          recEl.textContent = `⛔ EDGE GONE ON HRB (Adj ${edgeCheck.adjConf}% < 78%) — PASS`;
+          recEl.style.color = "#f87171";
           if (applyBtn) applyBtn.style.display = "none";
-        }
-        if (metaEl) {
-          metaEl.textContent = `Est. Win ${hk.pWinPct}% • Half-Kelly ${hk.kellyPct}% • Cap ${hk.singleCapPct}%${hk.isDrawdown ? " (Drawdown Brake)" : ""} • Free Cash ${fmtMoney(hk.availCash)}`;
+          if (metaEl) {
+            metaEl.textContent = `Orig ${edgeCheck.origConf}% → Adj ${edgeCheck.adjConf}% (${edgeCheck.deltaConf}%) • Degraded below 78% Tier 2 floor on Hard Rock Bet`;
+          }
+        } else {
+          const hk = computeManualHalfKelly(odds, confVal, selTxt, spTxt);
+          lastRecommendedKellyStake = hk.stake;
+          if (hk.stake >= hk.minStake) {
+            if (edgeCheck && edgeCheck.movedWorse) {
+              recEl.textContent = `⚠️ Tighter on HRB (Adj ${edgeCheck.adjConf}%) — Rec ${fmtMoney(hk.stake)} (${hk.units.toFixed(1)}U)`;
+              recEl.style.color = "#fbbf24";
+            } else if (edgeCheck) {
+              recEl.textContent = `✅ HRB Verified (Adj ${edgeCheck.adjConf}%) — Rec ${fmtMoney(hk.stake)} (${hk.units.toFixed(1)}U)`;
+              recEl.style.color = "#34d399";
+            } else {
+              recEl.textContent = `Rec: ${fmtMoney(hk.stake)} (${hk.units.toFixed(1)}U)`;
+              recEl.style.color = "#34d399";
+            }
+            if (applyBtn) applyBtn.style.display = "inline-block";
+          } else {
+            recEl.textContent = `Rec: Pass (<${fmtMoney(hk.minStake)} min edge or cash cap)`;
+            recEl.style.color = "#fbbf24";
+            if (applyBtn) applyBtn.style.display = "none";
+          }
+          if (metaEl) {
+            const shiftPrefix = edgeCheck
+              ? `HRB Adj ${edgeCheck.adjConf}% (Orig ${edgeCheck.origConf}%) • `
+              : "";
+            metaEl.textContent = `${shiftPrefix}Est. Win ${hk.pWinPct}% • Half-Kelly ${hk.kellyPct}% • Cap ${hk.singleCapPct}%${hk.isDrawdown ? " (Drawdown Brake)" : ""} • Free Cash ${fmtMoney(hk.availCash)}`;
+          }
         }
       }
 
-      // Live Odds Cap & Cash Guardrail Warning
+      // Live Edge-Gone, Odds Cap & Cash Guardrail Warning
       if (warnEl) {
         const warns = [];
+        if (edgeCheck && edgeCheck.isPass) {
+          warns.push(`⛔ EDGE GONE ON HARD ROCK — PASS: Line/odds shift dropped confidence from ${edgeCheck.origConf}% to ${edgeCheck.adjConf}% (<78% floor).`);
+        }
         if (!isNaN(odds) && odds !== 0 && (odds < -155 || odds > 130)) {
           warns.push(`Odds (${odds > 0 ? "+" + odds : odds}) are outside the system -155 to +130 sweet-spot cap.`);
         }
@@ -3422,14 +3519,23 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         setOddsValue("f", odds);
         document.getElementById("f-stake").value = Number(stake).toFixed(2);
         const confEl = document.getElementById("f-conf");
+        const origConfNum = prefillPlay.confidence_pct != null ? Number(prefillPlay.confidence_pct) : 82;
         if (confEl && prefillPlay.confidence_pct != null) {
-          const targetC = Number(prefillPlay.confidence_pct);
+          const targetC = origConfNum;
           const opts = [...confEl.options].map(o => Number(o.value));
           let bestOpt = opts[0];
           opts.forEach(v => { if (Math.abs(v - targetC) < Math.abs(bestOpt - targetC)) bestOpt = v; });
           confEl.value = String(bestOpt);
         }
+        window.__activeCuratedRef = {
+          origOdds: parseInt(String(odds || "").replace(/\+/g, ""), 10),
+          origParts: parseSelectionParts(sel),
+          origConf: origConfNum,
+          origSel: sel,
+          sport,
+        };
       } else {
+        window.__activeCuratedRef = null;
         document.getElementById("log-modal-title").textContent = "Log Placed Bet";
         document.getElementById("f-sel").value = "";
         setOddsValue("f", "-110");

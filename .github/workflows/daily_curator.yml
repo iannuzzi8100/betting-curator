@@ -16,6 +16,7 @@ on:
     - cron: '35 16 * * 0'          # 11:35 AM EST (Sun) — Settle Morning EPL + NFL 1PM Inactives Refresh
     - cron: '35 20 * * 0'          # 03:35 PM EST (Sun) — Settle 1PM NFL + NFL 4PM/SNF Refresh
     - cron: '23 22 * * *'          # 05:23 PM EST (Daily) — Sequential Off-Peak Primetime Scrape -> Curate -> Dashboard
+    - cron: '26 23 * * *'          # 06:26 PM EST (Daily) — Pre-Tipoff Live Hard Rock Line Refresh (Post-6PM NBA/NHL Lineup Locks)
     - cron: '30 3 * * 1'           # 10:30 PM EST (Sunday) — Weekly Performance Recap Digest to Telegram
   workflow_dispatch:
     inputs:
@@ -126,14 +127,14 @@ jobs:
       - name: Step 2 - Run Scraper (On Time-Slot Schedules OR Immediately After a Bet Settles)
         if: (github.event_name == 'schedule' && github.event.schedule != '45 12 * * 1,4') || (github.event_name == 'workflow_dispatch' && (inputs.stage == 'all' || inputs.stage == 'scraper' || inputs.stage == ''))
         run: |
-          if [ -f ".settled_changed" ] || [ "${{ github.event.schedule }}" = "45 11 * * 6,0" ] || [ "${{ github.event.schedule }}" = "11 13 * * 1-5" ] || [ "${{ github.event.schedule }}" = "15 16 * * 6" ] || [ "${{ github.event.schedule }}" = "45 19 * * 6" ] || [ "${{ github.event.schedule }}" = "35 16 * * 0" ] || [ "${{ github.event.schedule }}" = "35 20 * * 0" ] || [ "${{ github.event.schedule }}" = "23 22 * * *" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          if [ -f ".settled_changed" ] || [ "${{ github.event.schedule }}" = "45 11 * * 6,0" ] || [ "${{ github.event.schedule }}" = "11 13 * * 1-5" ] || [ "${{ github.event.schedule }}" = "15 16 * * 6" ] || [ "${{ github.event.schedule }}" = "45 19 * * 6" ] || [ "${{ github.event.schedule }}" = "35 16 * * 0" ] || [ "${{ github.event.schedule }}" = "35 20 * * 0" ] || [ "${{ github.event.schedule }}" = "23 22 * * *" ] || [ "${{ github.event.schedule }}" = "26 23 * * *" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             python scraper.py
           fi
 
       - name: Step 3 - Run Curator (On Time-Slot Schedules OR Immediately After a Bet Settles)
         if: (github.event_name == 'schedule' && github.event.schedule != '45 12 * * 1,4') || (github.event_name == 'workflow_dispatch' && (inputs.stage == 'all' || inputs.stage == 'curator' || inputs.stage == ''))
         run: |
-          if [ -f ".settled_changed" ] || [ "${{ github.event.schedule }}" = "45 11 * * 6,0" ] || [ "${{ github.event.schedule }}" = "11 13 * * 1-5" ] || [ "${{ github.event.schedule }}" = "15 16 * * 6" ] || [ "${{ github.event.schedule }}" = "45 19 * * 6" ] || [ "${{ github.event.schedule }}" = "35 16 * * 0" ] || [ "${{ github.event.schedule }}" = "35 20 * * 0" ] || [ "${{ github.event.schedule }}" = "23 22 * * *" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          if [ -f ".settled_changed" ] || [ "${{ github.event.schedule }}" = "45 11 * * 6,0" ] || [ "${{ github.event.schedule }}" = "11 13 * * 1-5" ] || [ "${{ github.event.schedule }}" = "15 16 * * 6" ] || [ "${{ github.event.schedule }}" = "45 19 * * 6" ] || [ "${{ github.event.schedule }}" = "35 16 * * 0" ] || [ "${{ github.event.schedule }}" = "35 20 * * 0" ] || [ "${{ github.event.schedule }}" = "23 22 * * *" ] || [ "${{ github.event.schedule }}" = "26 23 * * *" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             python curator.py
           fi
 
@@ -141,7 +142,7 @@ jobs:
         continue-on-error: true
         if: github.event.schedule != '45 12 * * 1,4' && inputs.stage != 'check_models'
         run: |
-          if [ -f ".tg_changed" ] || [ -f ".settled_changed" ] || [ "${{ github.event.schedule }}" = "12 8 * * *" ] || [ "${{ github.event.schedule }}" = "30 3 * * 1" ] || [ "${{ github.event.schedule }}" = "45 11 * * 6,0" ] || [ "${{ github.event.schedule }}" = "11 13 * * 1-5" ] || [ "${{ github.event.schedule }}" = "15 16 * * 6" ] || [ "${{ github.event.schedule }}" = "45 19 * * 6" ] || [ "${{ github.event.schedule }}" = "35 16 * * 0" ] || [ "${{ github.event.schedule }}" = "35 20 * * 0" ] || [ "${{ github.event.schedule }}" = "23 22 * * *" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          if [ -f ".tg_changed" ] || [ -f ".settled_changed" ] || [ "${{ github.event.schedule }}" = "12 8 * * *" ] || [ "${{ github.event.schedule }}" = "30 3 * * 1" ] || [ "${{ github.event.schedule }}" = "45 11 * * 6,0" ] || [ "${{ github.event.schedule }}" = "11 13 * * 1-5" ] || [ "${{ github.event.schedule }}" = "15 16 * * 6" ] || [ "${{ github.event.schedule }}" = "45 19 * * 6" ] || [ "${{ github.event.schedule }}" = "35 16 * * 0" ] || [ "${{ github.event.schedule }}" = "35 20 * * 0" ] || [ "${{ github.event.schedule }}" = "23 22 * * *" ] || [ "${{ github.event.schedule }}" = "26 23 * * *" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             python dashboard_app.py --build-static
             git config user.name "github-actions[bot]"
             git config user.email "github-actions[bot]@users.noreply.github.com"
