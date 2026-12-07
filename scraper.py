@@ -82,6 +82,20 @@ PROP_MARKET_LABELS = {
     "player_shots_on_goal": "Shots on Goal",
 }
 
+ODDS_API_PROP_TO_ESPN = {
+    "player_points": "Total Points",
+    "player_rebounds": "Total Rebounds",
+    "player_assists": "Total Assists",
+    "player_threes": "Total 3-Point Field Goals",
+    "player_points_rebounds_assists": "Total Pts, Reb, & Ast",
+    "player_shots_on_goal": "Total Shots on Goal",
+    "player_pass_yds": "Total Passing Yards",
+    "player_rush_yds": "Total Rushing Yards",
+    "player_reception_yds": "Total Receiving Yards",
+    "player_receptions": "Total Receptions",
+    "player_pass_tds": "Total Passing Touchdowns",
+}
+
 MAJOR_TV_NETWORKS = {
     "NBC", "CBS", "FOX", "ABC", "ESPN", "TNT", "TBS", "TRUTV",
     "PRIME VIDEO", "PRIME", "AMAZON PRIME", "NETFLIX", "PEACOCK",
@@ -287,6 +301,274 @@ def _format_est_slot_and_time(iso_utc_str):
     return slot_tag, time_est_str
 
 
+def _norm_player_key(name):
+    """Canonical lowercase alphanumeric player name key (strips Jr/Sr/II/III/IV and punctuation)."""
+    s = str(name or "").lower()
+    s = re.sub(r"\b(jr|sr|ii|iii|iv|v)\b\.?", "", s)
+    return " ".join(re.findall(r"[a-z0-9]+", s))
+
+
+_DISTINCTIVE_SCHOOL_TOKENS = {
+    "state", "tech", "central", "southern", "northern", "eastern", "western",
+    "international", "atlantic", "coast", "coastal", "pacific", "christian",
+    "methodist", "baptist", "lutheran", "poly", "valley", "city", "metro",
+}
+
+
+def _team_pair_match_score(espn_toks, hrb_toks):
+    """Returns Jaccard overlap score (>0) if team token sets plausibly refer to the same team, else 0.0."""
+    if not espn_toks or not hrb_toks:
+        return 0.0
+    common = espn_toks & hrb_toks
+    if not common:
+        return 0.0
+    # Prevent college collisions like "Michigan" vs "Michigan State" or "Oklahoma" vs "Oklahoma State"
+    for dt in _DISTINCTIVE_SCHOOL_TOKENS:
+        if (dt in espn_toks) != (dt in hrb_toks):
+            return 0.0
+    return len(common) / float(len(espn_toks | hrb_toks))
+
+
+def _lookup_hrb_game_odds(hrb_game_map, label, a_name, h_name):
+    """Matches an ESPN game (label, away, home) to its live Hard Rock Bet bulk odds entry."""
+    if not hrb_game_map:
+        return None
+    entries = hrb_game_map.get(str(label or "").upper()) or []
+    if not entries:
+        return None
+    a_toks = _norm_team_key(a_name)
+    h_toks = _norm_team_key(h_name)
+    if not a_toks or not h_toks:
+        return None
+    best_entry = None
+    best_score = 0.0
+    for ent in entries:
+        sa = _team_pair_match_score(a_toks, ent["a_toks"])
+        sh = _team_pair_match_score(h_toks, ent["h_toks"])
+        if sa > 0.0 and sh > 0.0:
+            comb = sa + sh
+            if comb > best_score:
+                best_score = comb
+                best_entry = ent
+    return best_entry
+
+
+def _extract_hrb_game_entry(g, hr_book):
+    """Extracts live Hard Rock Bet ML, Spread, and Total numbers from a single Odds API game object."""
+    home = g.get("home_team") or ""
+    away = g.get("away_team") or ""
+    h_toks = _norm_team_key(home)
+    a_toks = _norm_team_key(away)
+    entry = {
+        "home": home,
+        "away": away,
+        "h_toks": h_toks,
+        "a_toks": a_toks,
+        "h_ml": None,
+        "a_ml": None,
+        "d_ml": None,
+        "h_sp": None,
+        "h_sp_odds": None,
+        "a_sp_odds": None,
+        "t_line": None,
+        "t_over_odds": None,
+        "t_under_odds": None,
+    }
+    for m in hr_book.get("markets", []) or []:
+        mk = m.get("key")
+        outs = m.get("outcomes", []) or []
+        if mk == "h2h":
+            for o in outs:
+                nm = o.get("name", "")
+                pr = _safe_int_odds(o.get("price"))
+                if pr is None:
+                    continue
+                if nm == home or (nm != away and nm.lower() != "draw" and _team_pair_match_score(h_toks, _norm_team_key(nm)) > 0):
+                    entry["h_ml"] = pr
+                elif nm == away or (nm.lower() != "draw" and _team_pair_match_score(a_toks, _norm_team_key(nm)) > 0):
+                    entry["a_ml"] = pr
+                elif nm.lower() == "draw":
+                    entry["d_ml"] = pr
+        elif mk == "spreads":
+            for o in outs:
+                nm = o.get("name", "")
+                pt = _safe_float_line(o.get("point"))
+                pr = _safe_int_odds(o.get("price"))
+                if nm == home or (nm != away and _team_pair_match_score(h_toks, _norm_team_key(nm)) > 0):
+                    if pt is not None:
+                        entry["h_sp"] = pt
+                    if pr is not None:
+                        entry["h_sp_odds"] = pr
+                elif nm == away or _team_pair_match_score(a_toks, _norm_team_key(nm)) > 0:
+                    if pt is not None and entry["h_sp"] is None:
+                        entry["h_sp"] = -pt
+                    if pr is not None:
+                        entry["a_sp_odds"] = pr
+        elif mk == "totals":
+            for o in outs:
+                nm = str(o.get("name", "")).strip().lower()
+                pt = _safe_float_line(o.get("point"))
+                pr = _safe_int_odds(o.get("price"))
+                if pt is not None and entry["t_line"] is None:
+                    entry["t_line"] = pt
+                if nm == "over" and pr is not None:
+                    entry["t_over_odds"] = pr
+                elif nm == "under" and pr is not None:
+                    entry["t_under_odds"] = pr
+    return entry
+
+
+def _fetch_hrb_bulk_and_prop_overlay(now_utc, cutoff_utc, est_today_str):
+    """
+    Runs The Odds API bulk game fetch (bookmakers=hardrockbet + sharp consensus) and credit-safe
+    per-event player prop fetch ONCE before ESPN quant scoring.
+    - Conserves free-tier 500-credit/month quota: bulk game lines always run first; per-event props
+      only run when x-requests-remaining > 80 and cap at 3 games/sport (4 if >250 credits left).
+    - Caches raw JSON responses so Sharp +EV & Marquee scoring reuses them with 0 duplicate calls.
+    """
+    hrb_game_map = {}
+    hrb_prop_map = {}
+    bulk_cache = []
+    prop_event_cache = []
+    fetch_errors = []
+    rem_quota = None
+
+    if not ODDS_API_KEY:
+        return hrb_game_map, hrb_prop_map, bulk_cache, prop_event_cache, rem_quota, fetch_errors
+
+    # Phase 1: Bulk game odds across all active sports (highest ROI per credit: 1-3 credits per entire sport)
+    per_sport_prop_candidates = []
+    for sport_key in SPORTS_ODDS_KEYS:
+        sport_lbl = SPORT_KEY_TO_LABEL.get(sport_key, sport_key.upper())
+        # 0-credit pre-check: /v4/sports/{sport}/events is FREE in The Odds API and prevents spending credits on off-days
+        try:
+            ev_check_url = f"https://api.the-odds-api.com/v4/sports/{sport_key}/events"
+            ev_check_resp = requests.get(ev_check_url, params={"apiKey": ODDS_API_KEY}, timeout=10)
+            if ev_check_resp.status_code == 200:
+                upcoming = [
+                    e
+                    for e in ev_check_resp.json()
+                    if e.get("commence_time")
+                    and now_utc
+                    <= datetime.datetime.fromisoformat(e["commence_time"].replace("Z", "+00:00"))
+                    <= cutoff_utc
+                ]
+                if not upcoming:
+                    continue
+        except Exception:
+            pass
+
+        url = f"https://api.the-odds-api.com/v4/sports/{sport_key}/odds/"
+        params = {
+            "apiKey": ODDS_API_KEY,
+            "markets": MARKETS_BY_SPORT.get(sport_key, "h2h,spreads,totals"),
+            "oddsFormat": "american",
+            "bookmakers": "hardrockbet," + ",".join(SHARP_BOOK_KEYS),
+        }
+        try:
+            resp = requests.get(url, params=params, timeout=15)
+            hdr_rem = resp.headers.get("x-requests-remaining")
+            if hdr_rem is not None and str(hdr_rem).strip() != "":
+                try:
+                    rem_quota = int(float(hdr_rem))
+                except Exception:
+                    pass
+            if resp.status_code != 200:
+                continue
+            games = resp.json() or []
+            bulk_cache.append((sport_key, sport_lbl, games))
+
+            todays_evs = []
+            for g in games:
+                books = g.get("bookmakers", []) or []
+                hr_book = next((b for b in books if b.get("key") == "hardrockbet"), None)
+                if not hr_book:
+                    continue
+                ent = _extract_hrb_game_entry(g, hr_book)
+                hrb_game_map.setdefault(sport_lbl, []).append(ent)
+
+                commence = g.get("commence_time", "")
+                event_id = g.get("id")
+                home = g.get("home_team", "")
+                away = g.get("away_team", "")
+                if commence and event_id and sport_key in PROP_MARKETS_BY_SPORT:
+                    try:
+                        c_dt = datetime.datetime.fromisoformat(commence.replace("Z", "+00:00"))
+                        if now_utc <= c_dt <= cutoff_utc:
+                            c_est_str = c_dt.astimezone(datetime.timezone(datetime.timedelta(hours=-5))).strftime("%Y-%m-%d")
+                            is_today_est = (c_est_str == est_today_str)
+                            slot_tag, time_est_str = _format_est_slot_and_time(commence)
+                            # Prioritize today's EST slate & competitive/primetime games first
+                            sp_abs = abs(ent["h_sp"]) if ent["h_sp"] is not None else 9.0
+                            prio = (100 if is_today_est else 0) + (20 if "WINDOW 5" in slot_tag else 0) - sp_abs
+                            todays_evs.append((prio, event_id, away, home, slot_tag, time_est_str, is_today_est))
+                    except Exception:
+                        pass
+
+            if todays_evs:
+                todays_evs.sort(key=lambda x: x[0], reverse=True)
+                per_sport_prop_candidates.append((sport_key, sport_lbl, todays_evs))
+        except Exception as exc:
+            fetch_errors.append(f"- [{sport_key}] Odds fetch error: {exc}")
+
+    # Phase 2: Credit-safe per-event 1H & Player Prop fetch (ONLY when rem_quota > 80 so bulk game lines never dry up)
+    if rem_quota is not None and rem_quota > 80:
+        for sport_key, sport_lbl, todays_evs in per_sport_prop_candidates:
+            if rem_quota <= 80:
+                break
+            max_scan = 4 if rem_quota > 250 else 3
+            for _prio, ev_id, away, home, ev_slot_tag, ev_time_est, ev_is_today_est in todays_evs[:max_scan]:
+                if rem_quota <= 80:
+                    break
+                ev_url = f"https://api.the-odds-api.com/v4/sports/{sport_key}/events/{ev_id}/odds"
+                ev_params = {
+                    "apiKey": ODDS_API_KEY,
+                    "markets": PROP_MARKETS_BY_SPORT[sport_key],
+                    "oddsFormat": "american",
+                    "bookmakers": "hardrockbet,pinnacle,fanduel,draftkings",
+                }
+                try:
+                    p_resp = requests.get(ev_url, params=ev_params, timeout=15)
+                    p_hdr_rem = p_resp.headers.get("x-requests-remaining")
+                    if p_hdr_rem is not None and str(p_hdr_rem).strip() != "":
+                        try:
+                            rem_quota = int(float(p_hdr_rem))
+                        except Exception:
+                            pass
+                    if p_resp.status_code != 200:
+                        continue
+                    p_data = p_resp.json() or {}
+                    prop_event_cache.append((sport_key, sport_lbl, ev_id, away, home, ev_slot_tag, ev_time_est, ev_is_today_est, p_data))
+
+                    ev_books = p_data.get("bookmakers", []) or []
+                    hr_p = next((b for b in ev_books if b.get("key") == "hardrockbet"), None)
+                    if not hr_p:
+                        continue
+                    for m in hr_p.get("markets", []) or []:
+                        espn_pname = ODDS_API_PROP_TO_ESPN.get(m.get("key"))
+                        if not espn_pname:
+                            continue
+                        for o in m.get("outcomes", []) or []:
+                            player = o.get("description", "")
+                            side = str(o.get("name", "")).strip().lower()
+                            pt = _safe_float_line(o.get("point"))
+                            pr = _safe_int_odds(o.get("price"))
+                            pkey = _norm_player_key(player)
+                            if not pkey or pt is None or pr is None:
+                                continue
+                            rec = hrb_prop_map.setdefault((sport_lbl, pkey, espn_pname), {})
+                            if side == "over":
+                                rec["over_line"] = pt
+                                rec["over_odds"] = pr
+                            elif side == "under":
+                                rec["under_line"] = pt
+                                rec["under_odds"] = pr
+                except Exception:
+                    continue
+
+    return hrb_game_map, hrb_prop_map, bulk_cache, prop_event_cache, rem_quota, fetch_errors
+
+
 def fetch_hardrock_odds_and_props():
     game_lines = []
     prop_lines = []
@@ -295,446 +577,412 @@ def fetch_hardrock_odds_and_props():
     est_today_str = now_utc.astimezone(datetime.timezone(datetime.timedelta(hours=-5))).strftime("%Y-%m-%d")
     pillar_weights, _ = quant_signals.load_shadow_pillar_weights()
 
-    # 1. Run ESPN Quantitative & Marquee/Primetime Detector FIRST (100% Free & Unlimited)
-    #    so The Odds API always prioritizes every marquee/primetime game for full-market & player-prop deep scans.
-    espn_quant_games, espn_quant_props, marquee_meta = fetch_espn_quant_matchups_and_props(return_marquee_meta=True)
+    # 1. Fetch live Hard Rock Bet bulk game lines & credit-safe player props FIRST (0 duplicate API calls)
+    #    so every ESPN quant matchup, total, and player prop is scored & priced on ACTUAL Hard Rock Bet odds.
+    hrb_game_map, hrb_prop_map, bulk_cache, prop_event_cache, rem_quota, fetch_errors = _fetch_hrb_bulk_and_prop_overlay(
+        now_utc, cutoff_utc, est_today_str
+    )
 
-    if ODDS_API_KEY:
-        for sport_key in SPORTS_ODDS_KEYS:
-            sport_lbl = SPORT_KEY_TO_LABEL.get(sport_key, sport_key.upper())
-            # 0-credit pre-check: /v4/sports/{sport}/events is FREE in The Odds API and prevents spending credits on off-days
-            try:
-                ev_check_url = f"https://api.the-odds-api.com/v4/sports/{sport_key}/events"
-                ev_check_resp = requests.get(ev_check_url, params={"apiKey": ODDS_API_KEY}, timeout=10)
-                if ev_check_resp.status_code == 200:
-                    upcoming = [
-                        e
-                        for e in ev_check_resp.json()
-                        if e.get("commence_time")
-                        and now_utc
-                        <= datetime.datetime.fromisoformat(e["commence_time"].replace("Z", "+00:00"))
-                        <= cutoff_utc
-                    ]
-                    if not upcoming:
-                        continue
-            except Exception:
-                pass
+    # 2. Run ESPN Quantitative & Marquee/Primetime Detector with Live Hard Rock Bet Odds Overlay
+    overlay_stats = {"games_matched": 0, "props_matched": 0}
+    espn_quant_games, espn_quant_props, marquee_meta = fetch_espn_quant_matchups_and_props(
+        return_marquee_meta=True,
+        hrb_game_map=hrb_game_map,
+        hrb_prop_map=hrb_prop_map,
+        overlay_stats=overlay_stats,
+    )
 
-            url = f"https://api.the-odds-api.com/v4/sports/{sport_key}/odds/"
-            params = {
-                "apiKey": ODDS_API_KEY,
-                "markets": MARKETS_BY_SPORT.get(sport_key, "h2h,spreads,totals"),
-                "oddsFormat": "american",
-                "bookmakers": "hardrockbet," + ",".join(SHARP_BOOK_KEYS),
-            }
-            try:
-                resp = requests.get(url, params=params, timeout=15)
-                if resp.status_code != 200:
-                    continue
-                rem_quota = int(resp.headers.get("x-requests-remaining", "0") or 0)
-                games = resp.json()
-                todays_event_ids = []
+    # 3. Emit visible Odds API quota & live Hard Rock Bet overlay coverage banner
+    quota_str = str(rem_quota) if rem_quota is not None else ("disabled" if not ODDS_API_KEY else "unknown")
+    hrb_total_games = sum(len(v) for v in hrb_game_map.values())
+    quota_banner = (
+        f"- [ODDS API QUOTA: {quota_str} remaining | HRB Live Overlay: "
+        f"{overlay_stats['games_matched']}/{hrb_total_games} games matched, "
+        f"{overlay_stats['props_matched']}/{len(hrb_prop_map)} props matched]"
+    )
+    print(quota_banner)
+    game_lines.append(quota_banner)
+    game_lines.extend(fetch_errors)
 
-                for g in games:
-                    home = g.get("home_team")
-                    away = g.get("away_team")
-                    commence = g.get("commence_time", "")
-                    event_id = g.get("id")
-                    books = g.get("bookmakers", [])
+    # 4. Score cached Odds API Bulk Sharp +EV / Stale Line / Marquee candidates (0 extra network calls)
+    for sport_key, sport_lbl, games in bulk_cache:
+        for g in games:
+            home = g.get("home_team")
+            away = g.get("away_team")
+            commence = g.get("commence_time", "")
+            event_id = g.get("id")
+            books = g.get("bookmakers", [])
 
-                    hr_book = next((b for b in books if b["key"] == "hardrockbet"), None)
-                    sharp_books = [b for b in books if b["key"] in SHARP_BOOK_KEYS]
-                    sharp_book = next((b for b in books if b["key"] == "pinnacle"), None) or (
-                        sharp_books[0] if sharp_books else None
-                    )
-                    if not hr_book:
-                        continue
+            hr_book = next((b for b in books if b["key"] == "hardrockbet"), None)
+            sharp_books = [b for b in books if b["key"] in SHARP_BOOK_KEYS]
+            sharp_book = next((b for b in books if b["key"] == "pinnacle"), None) or (
+                sharp_books[0] if sharp_books else None
+            )
+            if not hr_book:
+                continue
 
-                    mq_entry = _find_marquee_entry(marquee_meta, sport_key, away, home)
-                    slot_tag, time_est_str = _format_est_slot_and_time(commence)
-                    is_today_slate = False
-                    is_today_est = False
-                    if commence and event_id:
-                        try:
-                            c_dt = datetime.datetime.fromisoformat(commence.replace("Z", "+00:00"))
-                            c_est_str = c_dt.astimezone(datetime.timezone(datetime.timedelta(hours=-5))).strftime("%Y-%m-%d")
-                            is_today_est = (c_est_str == est_today_str)
-                            if now_utc <= c_dt <= cutoff_utc:
-                                is_today_slate = True
-                                todays_event_ids.append((event_id, f"{away} @ {home}", mq_entry, slot_tag, time_est_str, is_today_est))
-                        except Exception:
-                            pass
+            mq_entry = _find_marquee_entry(marquee_meta, sport_key, away, home)
+            slot_tag, time_est_str = _format_est_slot_and_time(commence)
+            is_today_slate = False
+            is_today_est = False
+            if commence and event_id:
+                try:
+                    c_dt = datetime.datetime.fromisoformat(commence.replace("Z", "+00:00"))
+                    c_est_str = c_dt.astimezone(datetime.timezone(datetime.timedelta(hours=-5))).strftime("%Y-%m-%d")
+                    is_today_est = (c_est_str == est_today_str)
+                    if now_utc <= c_dt <= cutoff_utc:
+                        is_today_slate = True
+                except Exception:
+                    pass
 
-                    # Multi-book sharp lookup for consensus No-Vig devigging & stale line outlier detection
-                    hr_summary = []
-                    ev_tags = []
-                    best_sharp_game = None
-                    has_pinnacle_bulk = any(b["key"] == "pinnacle" for b in sharp_books)
-                    for m in hr_book.get("markets", []):
-                        m_key = m["key"]
-                        outcomes_str = []
+            # Multi-book sharp lookup for consensus No-Vig devigging & stale line outlier detection
+            hr_summary = []
+            ev_tags = []
+            best_sharp_game = None
+            has_pinnacle_bulk = any(b["key"] == "pinnacle" for b in sharp_books)
+            for m in hr_book.get("markets", []):
+                m_key = m["key"]
+                outcomes_str = []
 
-                        for o in m.get("outcomes", []):
-                            o_name = o["name"]
-                            o_pt = o.get("point")
-                            o_price = o["price"]
-                            outcomes_str.append(f"{o_name} {o_pt if o_pt is not None else ''} ({o_price:+d})".strip())
+                for o in m.get("outcomes", []):
+                    o_name = o["name"]
+                    o_pt = o.get("point")
+                    o_price = o["price"]
+                    outcomes_str.append(f"{o_name} {o_pt if o_pt is not None else ''} ({o_price:+d})".strip())
 
-                            if o_price < -160:
-                                continue
-
-                            # Collect matching 2-way fair probabilities across all available sharp books
-                            fair_probs = []
-                            stale_diffs = []
-                            for sb in sharp_books:
-                                sb_m = next((sm for sm in sb.get("markets", []) if sm["key"] == m_key), None)
-                                if not sb_m or len(sb_m.get("outcomes", [])) != 2:
-                                    continue
-                                s_outs = sb_m["outcomes"]
-                                s_same_side = next((x for x in s_outs if x["name"] == o_name), None)
-                                s_other = next((x for x in s_outs if x["name"] != o_name), None)
-                                if not s_same_side or not s_other:
-                                    continue
-
-                                s_pt = s_same_side.get("point")
-                                if s_pt == o_pt:
-                                    fp, _, _ = compute_novig_ev(o_price, s_same_side["price"], s_other["price"])
-                                    if fp > 0:
-                                        fair_probs.append(fp / 100.0)
-                                elif o_pt is not None and s_pt is not None and o_price >= -125:
-                                    # Detect Stale Hard Rock Line Outlier vs Sharp Consensus
-                                    if m_key == "spreads" and o_pt > s_pt:
-                                        stale_diffs.append(f"{sb['key']}:{s_pt}")
-                                    elif m_key == "totals" and (
-                                        (o_name == "Over" and o_pt < s_pt) or (o_name == "Under" and o_pt > s_pt)
-                                    ):
-                                        stale_diffs.append(f"{sb['key']}:{s_pt}")
-
-                            ev_pct_val = 0.0
-                            if fair_probs:
-                                avg_fp = sum(fair_probs) / len(fair_probs)
-                                hr_dec = american_to_decimal(o_price)
-                                ev_pct_val = round(((avg_fp * hr_dec) - 1.0) * 100.0, 2)
-                                b_dec = hr_dec - 1.0
-                                full_k = ((b_dec * avg_fp) - (1.0 - avg_fp)) / b_dec if b_dec > 0 else 0.0
-                                q_kelly = round(max(0.0, full_k * 0.25 * 100.0), 1)
-                                if ev_pct_val >= 1.5:
-                                    ev_tags.append(
-                                        f"[+EV ({len(fair_probs)}B Consensus): {m_key.upper()} {o_name} {o_pt if o_pt is not None else ''} @ {o_price:+d} | "
-                                        f"FairWin: {round(avg_fp*100,1)}% | EV: +{ev_pct_val}% | 1/4-Kelly: {q_kelly}%]"
-                                    )
-                            if len(stale_diffs) >= 2:
-                                ev_tags.append(
-                                    f"[🔥 STALE LINE: {m_key.upper()} {o_name} {o_pt} ({o_price:+d}) on HRB vs Sharp ({', '.join(stale_diffs[:3])})]"
-                                )
-
-                            # Score EVERY full-game Hard Rock Bet vs. Pinnacle/Sharp +EV & Stale Line candidate
-                            if ev_pct_val >= 1.5 or len(stale_diffs) >= 1:
-                                max_lay = -7.5 if sport_key == "americanfootball_ncaaf" else -6.5
-                                if not (m_key == "spreads" and o_pt is not None and o_pt < max_lay):
-                                    c_score, c_reasons = _score_market_candidate_confidence(
-                                        ev_pct=ev_pct_val,
-                                        has_line_edge=len(stale_diffs) >= 1,
-                                        stale_book_count=len(stale_diffs),
-                                        is_pinnacle=has_pinnacle_bulk,
-                                        n_sharp_books=max(len(fair_probs), len(stale_diffs)),
-                                        hr_price=o_price,
-                                        sport_label=sport_lbl,
-                                        market_key=m_key,
-                                        line_pt=o_pt,
-                                        pillar_weights=pillar_weights,
-                                    )
-                                    if c_score > 0:
-                                        if m_key == "h2h":
-                                            pick_lbl = f"{o_name} ML ({o_price:+d})"
-                                            mkt_lbl = "Sharp ML"
-                                        elif m_key == "spreads":
-                                            pick_lbl = f"{o_name} {o_pt:+.1f} ({o_price:+d})"
-                                            mkt_lbl = "Sharp Spread"
-                                        else:
-                                            pick_lbl = f"{o_name} {o_pt} ({o_price:+d})"
-                                            mkt_lbl = "Sharp Total"
-                                        if mq_entry is not None:
-                                            mq_entry["candidates"].append({
-                                                "score": c_score,
-                                                "pick": pick_lbl,
-                                                "market": mkt_lbl,
-                                                "reasons": ", ".join(c_reasons),
-                                            })
-                                        if is_today_est and c_score >= 65:
-                                            if best_sharp_game is None or c_score > best_sharp_game["score"]:
-                                                best_sharp_game = {
-                                                    "score": c_score,
-                                                    "pick": pick_lbl,
-                                                    "market": mkt_lbl,
-                                                    "reasons": ", ".join(c_reasons),
-                                                }
-
-                        hr_summary.append(f"{m_key.upper()}: [{', '.join(outcomes_str)}]")
-
-                    if not is_today_slate and not ev_tags:
+                    if o_price < -160:
                         continue
 
-                    ev_banner = (" -> " + " ".join(ev_tags)) if ev_tags else ""
-                    sharp_label = sharp_book["key"] if sharp_book else "none"
-                    mq_prefix = f"[MARQUEE: {mq_entry['reason']}] " if mq_entry else ""
-                    game_lines.append(
-                        f"- [{sport_key}] {mq_prefix}{away} @ {home} ({commence}) [SharpRef: {sharp_label}] -> {' ; '.join(hr_summary)}{ev_banner}"
-                    )
-                    if best_sharp_game is not None:
-                        sc_v, sc_b, sc_t = _format_confidence_meter(best_sharp_game["score"])
-                        game_lines.append(
-                            f"- [{sport_lbl} SHARP QUANT] {slot_tag} ({time_est_str}) {away} @ {home} -> "
-                            f"HRB {best_sharp_game['market']} vs {sharp_label} -> "
-                            f"[CONFIDENCE METER: {sc_v}% | {sc_b} | {sc_t} -> Top Play: {best_sharp_game['pick']} ({best_sharp_game['reasons']})]"
+                    # Collect matching 2-way fair probabilities across all available sharp books
+                    fair_probs = []
+                    stale_diffs = []
+                    for sb in sharp_books:
+                        sb_m = next((sm for sm in sb.get("markets", []) if sm["key"] == m_key), None)
+                        if not sb_m or len(sb_m.get("outcomes", [])) != 2:
+                            continue
+                        s_outs = sb_m["outcomes"]
+                        s_same_side = next((x for x in s_outs if x["name"] == o_name), None)
+                        s_other = next((x for x in s_outs if x["name"] != o_name), None)
+                        if not s_same_side or not s_other:
+                            continue
+
+                        s_pt = s_same_side.get("point")
+                        if s_pt == o_pt:
+                            fp, _, _ = compute_novig_ev(o_price, s_same_side["price"], s_other["price"])
+                            if fp > 0:
+                                fair_probs.append(fp / 100.0)
+                        elif o_pt is not None and s_pt is not None and o_price >= -125:
+                            # Detect Stale Hard Rock Line Outlier vs Sharp Consensus
+                            if m_key == "spreads" and o_pt > s_pt:
+                                stale_diffs.append(f"{sb['key']}:{s_pt}")
+                            elif m_key == "totals" and (
+                                (o_name == "Over" and o_pt < s_pt) or (o_name == "Under" and o_pt > s_pt)
+                            ):
+                                stale_diffs.append(f"{sb['key']}:{s_pt}")
+
+                    ev_pct_val = 0.0
+                    if fair_probs:
+                        avg_fp = sum(fair_probs) / len(fair_probs)
+                        hr_dec = american_to_decimal(o_price)
+                        ev_pct_val = round(((avg_fp * hr_dec) - 1.0) * 100.0, 2)
+                        b_dec = hr_dec - 1.0
+                        full_k = ((b_dec * avg_fp) - (1.0 - avg_fp)) / b_dec if b_dec > 0 else 0.0
+                        q_kelly = round(max(0.0, full_k * 0.25 * 100.0), 1)
+                        if ev_pct_val >= 1.5:
+                            ev_tags.append(
+                                f"[+EV ({len(fair_probs)}B Consensus): {m_key.upper()} {o_name} {o_pt if o_pt is not None else ''} @ {o_price:+d} | "
+                                f"FairWin: {round(avg_fp*100,1)}% | EV: +{ev_pct_val}% | 1/4-Kelly: {q_kelly}%]"
+                            )
+                    if len(stale_diffs) >= 2:
+                        ev_tags.append(
+                            f"[🔥 STALE LINE: {m_key.upper()} {o_name} {o_pt} ({o_price:+d}) on HRB vs Sharp ({', '.join(stale_diffs[:3])})]"
                         )
 
-                # Prioritize MARQUEE / PRIMETIME games FIRST in per-event 1H & Player Prop deep scan
-                if sport_key in PROP_MARKETS_BY_SPORT and todays_event_ids and rem_quota > 40:
-                    marquee_evs = [x for x in todays_event_ids if x[2] is not None]
-                    other_evs = [x for x in todays_event_ids if x[2] is None]
-                    max_scan = 6 if marquee_evs else 4
-                    scan_queue = marquee_evs[:6]
-                    if rem_quota > 60 and len(scan_queue) < max_scan:
-                        scan_queue.extend(other_evs[: max_scan - len(scan_queue)])
-
-                    for ev_id, matchup, mq_entry, ev_slot_tag, ev_time_est, ev_is_today_est in scan_queue:
-                        ev_url = f"https://api.the-odds-api.com/v4/sports/{sport_key}/events/{ev_id}/odds"
-                        ev_params = {
-                            "apiKey": ODDS_API_KEY,
-                            "markets": PROP_MARKETS_BY_SPORT[sport_key],
-                            "oddsFormat": "american",
-                            "bookmakers": "hardrockbet,pinnacle,fanduel,draftkings",
-                        }
-                        try:
-                            p_resp = requests.get(ev_url, params=ev_params, timeout=15)
-                            if p_resp.status_code != 200:
-                                continue
-                            p_data = p_resp.json()
-                            ev_books = p_data.get("bookmakers", [])
-                            hr_p = next((b for b in ev_books if b["key"] == "hardrockbet"), None)
-                            ref_books = [b for b in ev_books if b["key"] in ("pinnacle", "fanduel", "draftkings")]
-                            ref_p = (
-                                next((b for b in ref_books if b["key"] == "pinnacle"), None)
-                                or next((b for b in ref_books if b["key"] == "fanduel"), None)
-                                or next((b for b in ref_books if b["key"] == "draftkings"), None)
+                    # Score EVERY full-game Hard Rock Bet vs. Pinnacle/Sharp +EV & Stale Line candidate
+                    if ev_pct_val >= 1.5 or len(stale_diffs) >= 1:
+                        max_lay = -7.5 if sport_key == "americanfootball_ncaaf" else -6.5
+                        if not (m_key == "spreads" and o_pt is not None and o_pt < max_lay):
+                            c_score, c_reasons = _score_market_candidate_confidence(
+                                ev_pct=ev_pct_val,
+                                has_line_edge=len(stale_diffs) >= 1,
+                                stale_book_count=len(stale_diffs),
+                                is_pinnacle=has_pinnacle_bulk,
+                                n_sharp_books=max(len(fair_probs), len(stale_diffs)),
+                                hr_price=o_price,
+                                sport_label=sport_lbl,
+                                market_key=m_key,
+                                line_pt=o_pt,
+                                pillar_weights=pillar_weights,
                             )
-                            if not hr_p or not ref_p:
-                                continue
+                            if c_score > 0:
+                                if m_key == "h2h":
+                                    pick_lbl = f"{o_name} ML ({o_price:+d})"
+                                    mkt_lbl = "Sharp ML"
+                                elif m_key == "spreads":
+                                    pick_lbl = f"{o_name} {o_pt:+.1f} ({o_price:+d})"
+                                    mkt_lbl = "Sharp Spread"
+                                else:
+                                    pick_lbl = f"{o_name} {o_pt} ({o_price:+d})"
+                                    mkt_lbl = "Sharp Total"
+                                if mq_entry is not None:
+                                    mq_entry["candidates"].append({
+                                        "score": c_score,
+                                        "pick": pick_lbl,
+                                        "market": mkt_lbl,
+                                        "reasons": ", ".join(c_reasons),
+                                    })
+                                if is_today_est and c_score >= 65:
+                                    if best_sharp_game is None or c_score > best_sharp_game["score"]:
+                                        best_sharp_game = {
+                                            "score": c_score,
+                                            "pick": pick_lbl,
+                                            "market": mkt_lbl,
+                                            "reasons": ", ".join(c_reasons),
+                                        }
 
-                            # Build per-book lookup so we can compute multi-book sharp consensus + Pinnacle priority
-                            ref_lookups = {}
-                            for rb in ref_books:
-                                lk = {}
-                                for rm in rb.get("markets", []):
-                                    for ro in rm.get("outcomes", []):
-                                        lk[(rm["key"], ro.get("description", ""), ro.get("name", ""))] = (
-                                            ro.get("point"),
-                                            ro.get("price"),
-                                        )
-                                ref_lookups[rb["key"]] = lk
+                hr_summary.append(f"{m_key.upper()}: [{', '.join(outcomes_str)}]")
 
-                            for m in hr_p.get("markets", []):
-                                m_key = m["key"]
-                                m_disp = PROP_MARKET_LABELS.get(m_key, m_key)
-                                if m_key in ("spreads_h1", "totals_h1"):
-                                    for o in m.get("outcomes", []):
-                                        o_name = o.get("name", "")
-                                        o_pt = o.get("point")
-                                        o_price = o.get("price")
-                                        if o_pt is None or o_price is None or o_price < -155 or o_price > 130:
-                                            continue
-                                        h1_fps = []
-                                        h1_stale = 0
-                                        h1_has_pin = False
-                                        for rb in ref_books:
-                                            s_outs = [
-                                                ro for rm in rb.get("markets", []) if rm["key"] == m_key for ro in rm.get("outcomes", [])
-                                            ]
-                                            if len(s_outs) != 2:
-                                                continue
-                                            s_same = next((x for x in s_outs if x.get("name") == o_name), None)
-                                            s_other = next((x for x in s_outs if x.get("name") != o_name), None)
-                                            if not s_same or not s_other:
-                                                continue
-                                            if s_same.get("point") == o_pt:
-                                                fp, _, _ = compute_novig_ev(o_price, s_same["price"], s_other["price"])
-                                                if fp > 0:
-                                                    h1_fps.append(fp / 100.0)
-                                                    if rb["key"] == "pinnacle":
-                                                        h1_has_pin = True
-                                            elif s_same.get("point") is not None and o_price >= -125:
-                                                sp_ref = s_same.get("point")
-                                                if (m_key == "spreads_h1" and o_pt > sp_ref) or (
-                                                    m_key == "totals_h1"
-                                                    and ((o_name == "Over" and o_pt < sp_ref) or (o_name == "Under" and o_pt > sp_ref))
-                                                ):
-                                                    h1_stale += 1
-                                                    if rb["key"] == "pinnacle":
-                                                        h1_has_pin = True
-                                        h1_ev = 0.0
-                                        fair_p = 0.0
-                                        q_kelly = 0.0
-                                        if h1_fps:
-                                            avg_fp = sum(h1_fps) / len(h1_fps)
-                                            hr_dec = american_to_decimal(o_price)
-                                            fair_p = round(avg_fp * 100.0, 1)
-                                            h1_ev = round(((avg_fp * hr_dec) - 1.0) * 100.0, 2)
-                                            b_dec = hr_dec - 1.0
-                                            full_k = ((b_dec * avg_fp) - (1.0 - avg_fp)) / b_dec if b_dec > 0 else 0.0
-                                            q_kelly = round(max(0.0, full_k * 0.25 * 100.0), 1)
-                                        if h1_ev >= 1.5 or h1_stale >= 1:
-                                            c_score, c_reasons = _score_market_candidate_confidence(
-                                                ev_pct=h1_ev,
-                                                has_line_edge=h1_stale >= 1,
-                                                stale_book_count=h1_stale,
-                                                is_pinnacle=h1_has_pin,
-                                                n_sharp_books=max(len(h1_fps), h1_stale),
-                                                hr_price=o_price,
-                                                sport_label=sport_lbl,
-                                                market_key=m_key,
-                                                line_pt=o_pt,
-                                                pillar_weights=pillar_weights,
-                                            )
-                                            cm_str = ""
-                                            pt_fmt = f"{o_pt:+.1f}" if m_key == "spreads_h1" else f"{o_pt}"
-                                            h1_pick = f"{o_name} {pt_fmt} 1H ({o_price:+d})" if m_key == "spreads_h1" else f"1H {o_name} {pt_fmt} ({o_price:+d})"
-                                            if c_score >= 65:
-                                                sc_v, sc_b, sc_t = _format_confidence_meter(c_score)
-                                                cm_str = f" [CONFIDENCE METER: {sc_v}% | {sc_b} | {sc_t}]"
-                                                if ev_is_today_est:
-                                                    game_lines.append(
-                                                        f"- [{sport_lbl} SHARP QUANT] {ev_slot_tag} ({ev_time_est}) {matchup} -> "
-                                                        f"HRB {m_disp} vs Sharp -> "
-                                                        f"[CONFIDENCE METER: {sc_v}% | {sc_b} | {sc_t} -> Top Play: {h1_pick} ({', '.join(c_reasons)})]"
-                                                    )
-                                            game_lines.append(
-                                                f"- [{sport_key} 1H] {matchup} -> {m_disp} {o_name} {pt_fmt} ({o_price:+d}) "
-                                                f"| FairWin: {fair_p}% | EV: +{h1_ev}% | 1/4-Kelly: {q_kelly}%{cm_str}"
-                                            )
-                                            if mq_entry is not None and c_score > 0:
-                                                mq_entry["candidates"].append({
-                                                    "score": c_score,
-                                                    "pick": h1_pick,
-                                                    "market": m_disp,
-                                                    "reasons": ", ".join(c_reasons),
-                                                })
-                                    continue
+            if not is_today_slate and not ev_tags:
+                continue
 
-                                for o in m.get("outcomes", []):
-                                    player = o.get("description", "")
-                                    side = o.get("name", "")
-                                    opp_side = "Under" if side == "Over" else "Over"
-                                    hr_pt = o.get("point")
-                                    hr_price = o.get("price")
-                                    if hr_pt is None or hr_price is None or hr_price < -155 or hr_price > 130:
-                                        continue
+            ev_banner = (" -> " + " ".join(ev_tags)) if ev_tags else ""
+            sharp_label = sharp_book["key"] if sharp_book else "none"
+            mq_prefix = f"[MARQUEE: {mq_entry['reason']}] " if mq_entry else ""
+            game_lines.append(
+                f"- [{sport_key}] {mq_prefix}{away} @ {home} ({commence}) [SharpRef: {sharp_label}] -> {' ; '.join(hr_summary)}{ev_banner}"
+            )
+            if best_sharp_game is not None:
+                sc_v, sc_b, sc_t = _format_confidence_meter(best_sharp_game["score"])
+                game_lines.append(
+                    f"- [{sport_lbl} SHARP QUANT] {slot_tag} ({time_est_str}) {away} @ {home} -> "
+                    f"[HRB LIVE] HRB {best_sharp_game['market']} vs {sharp_label} -> "
+                    f"[CONFIDENCE METER: {sc_v}% | {sc_b} | {sc_t} -> Top Play: {best_sharp_game['pick']} ({best_sharp_game['reasons']})]"
+                )
 
-                                    p_fps = []
-                                    stale_books = []
-                                    has_pin_prop = False
-                                    best_ref_label = ref_p["key"]
-                                    best_ref_pt = None
-                                    best_ref_price = None
+    # 5. Score cached per-event 1H & Player Prop Sharp +EV / Stale Line / Marquee candidates (0 extra calls)
+    for sport_key, sport_lbl, _ev_id, away, home, ev_slot_tag, ev_time_est, ev_is_today_est, p_data in prop_event_cache:
+        matchup = f"{away} @ {home}"
+        mq_entry = _find_marquee_entry(marquee_meta, sport_key, away, home)
+        ev_books = p_data.get("bookmakers", [])
+        hr_p = next((b for b in ev_books if b["key"] == "hardrockbet"), None)
+        ref_books = [b for b in ev_books if b["key"] in ("pinnacle", "fanduel", "draftkings")]
+        ref_p = (
+            next((b for b in ref_books if b["key"] == "pinnacle"), None)
+            or next((b for b in ref_books if b["key"] == "fanduel"), None)
+            or next((b for b in ref_books if b["key"] == "draftkings"), None)
+        )
+        if not hr_p or not ref_p:
+            continue
 
-                                    for rb_key, lk in ref_lookups.items():
-                                        rv = lk.get((m_key, player, side))
-                                        ro_opp = lk.get((m_key, player, opp_side))
-                                        if not rv or rv[0] is None or rv[1] is None:
-                                            continue
-                                        r_pt, r_pr = rv
-                                        # Market Width (Hold) Filter: reject wide/illiquid sharp markets (> 9.5% total hold)
-                                        if ro_opp and ro_opp[1] is not None:
-                                            if (american_to_implied(r_pr) + american_to_implied(ro_opp[1])) > 1.095:
-                                                continue
-                                        if best_ref_pt is None or rb_key == "pinnacle":
-                                            best_ref_label = rb_key
-                                            best_ref_pt = r_pt
-                                            best_ref_price = r_pr
+        # Build per-book lookup so we can compute multi-book sharp consensus + Pinnacle priority
+        ref_lookups = {}
+        for rb in ref_books:
+            lk = {}
+            for rm in rb.get("markets", []):
+                for ro in rm.get("outcomes", []):
+                    lk[(rm["key"], ro.get("description", ""), ro.get("name", ""))] = (
+                        ro.get("point"),
+                        ro.get("price"),
+                    )
+            ref_lookups[rb["key"]] = lk
 
-                                        if hr_pt == r_pt and ro_opp and ro_opp[0] == hr_pt and ro_opp[1] is not None:
-                                            fp, _, _ = compute_novig_ev(hr_price, r_pr, ro_opp[1])
-                                            if fp > 0:
-                                                p_fps.append(fp / 100.0)
-                                                if rb_key == "pinnacle":
-                                                    has_pin_prop = True
-                                        elif (
-                                            ((side == "Over" and hr_pt < r_pt) or (side == "Under" and hr_pt > r_pt))
-                                            and hr_price >= (r_pr - 25)
-                                        ):
-                                            stale_books.append(f"{rb_key}:{r_pt}")
-                                            if rb_key == "pinnacle":
-                                                has_pin_prop = True
-
-                                    if best_ref_pt is None:
-                                        continue
-
-                                    prop_ev = 0.0
-                                    ev_str = ""
-                                    if p_fps:
-                                        avg_fp = sum(p_fps) / len(p_fps)
-                                        hr_dec = american_to_decimal(hr_price)
-                                        prop_ev = round(((avg_fp * hr_dec) - 1.0) * 100.0, 2)
-                                        b_dec = hr_dec - 1.0
-                                        full_k = ((b_dec * avg_fp) - (1.0 - avg_fp)) / b_dec if b_dec > 0 else 0.0
-                                        q_kelly = round(max(0.0, full_k * 0.25 * 100.0), 1)
-                                        if prop_ev >= 2.0:
-                                            ev_str = f" | FairWin: {round(avg_fp*100,1)}% | EV: +{prop_ev}% | 1/4-Kelly: {q_kelly}%"
-
-                                    has_line_edge = len(stale_books) >= 1
-                                    if has_line_edge or prop_ev >= 2.0:
-                                        c_score, c_reasons = _score_market_candidate_confidence(
-                                            ev_pct=prop_ev,
-                                            has_line_edge=has_line_edge,
-                                            stale_book_count=len(stale_books),
-                                            is_pinnacle=has_pin_prop,
-                                            n_sharp_books=max(len(p_fps), len(stale_books)),
-                                            hr_price=hr_price,
-                                            sport_label=sport_lbl,
-                                            market_key=m_key,
-                                            line_pt=hr_pt,
-                                            pillar_weights=pillar_weights,
-                                        )
-                                        # Severe outdoor NFL weather adjustment for Passing Props
-                                        if (
-                                            c_score > 0
-                                            and sport_key == "americanfootball_nfl"
-                                            and m_key in ("player_pass_yds", "player_pass_tds")
-                                            and mq_entry is not None
-                                            and (mq_entry.get("weather") or {}).get("severe")
-                                        ):
-                                            if side == "Over":
-                                                c_score = max(25, c_score - 8)
-                                                c_reasons.append("Severe Weather Wind/Precip (-8)")
-                                            elif side == "Under":
-                                                c_score = min(96, c_score + 6)
-                                                c_reasons.append("Severe Weather Wind/Precip (+6)")
-                                        cm_str = ""
-                                        prop_pick = f"{player} {side} {hr_pt} {m_disp} ({hr_price:+d})"
-                                        if c_score >= 65:
-                                            sc_v, sc_b, sc_t = _format_confidence_meter(c_score)
-                                            cm_str = f" [CONFIDENCE METER: {sc_v}% | {sc_b} | {sc_t}]"
-                                            if ev_is_today_est:
-                                                prop_lines.append(
-                                                    f"- [{sport_lbl} SHARP PROP QUANT] {ev_slot_tag} ({ev_time_est}) {matchup} -> "
-                                                    f"HRB vs {best_ref_label} {best_ref_pt} ({best_ref_price:+d}){ev_str} -> "
-                                                    f"[CONFIDENCE METER: {sc_v}% | {sc_b} | {sc_t} -> Top Play: {prop_pick} ({', '.join(c_reasons)})]"
-                                                )
-                                        prop_lines.append(
-                                            f"- [{sport_key} PROP] {player} ({matchup}) {m_disp} {side} {hr_pt} ({hr_price:+d}) "
-                                            f"vs {best_ref_label} {best_ref_pt} ({best_ref_price:+d}){ev_str}{cm_str}"
-                                        )
-                                        if mq_entry is not None and c_score > 0:
-                                            mq_entry["candidates"].append({
-                                                "score": c_score,
-                                                "pick": prop_pick,
-                                                "market": f"Player Prop ({m_disp})",
-                                                "reasons": ", ".join(c_reasons),
-                                            })
-                        except Exception:
+        for m in hr_p.get("markets", []):
+            m_key = m["key"]
+            m_disp = PROP_MARKET_LABELS.get(m_key, m_key)
+            if m_key in ("spreads_h1", "totals_h1"):
+                for o in m.get("outcomes", []):
+                    o_name = o.get("name", "")
+                    o_pt = o.get("point")
+                    o_price = o.get("price")
+                    if o_pt is None or o_price is None or o_price < -155 or o_price > 130:
+                        continue
+                    h1_fps = []
+                    h1_stale = 0
+                    h1_has_pin = False
+                    for rb in ref_books:
+                        s_outs = [
+                            ro for rm in rb.get("markets", []) if rm["key"] == m_key for ro in rm.get("outcomes", [])
+                        ]
+                        if len(s_outs) != 2:
                             continue
-            except Exception as exc:
-                game_lines.append(f"- [{sport_key}] Odds fetch error: {exc}")
+                        s_same = next((x for x in s_outs if x.get("name") == o_name), None)
+                        s_other = next((x for x in s_outs if x.get("name") != o_name), None)
+                        if not s_same or not s_other:
+                            continue
+                        if s_same.get("point") == o_pt:
+                            fp, _, _ = compute_novig_ev(o_price, s_same["price"], s_other["price"])
+                            if fp > 0:
+                                h1_fps.append(fp / 100.0)
+                                if rb["key"] == "pinnacle":
+                                    h1_has_pin = True
+                        elif s_same.get("point") is not None and o_price >= -125:
+                            sp_ref = s_same.get("point")
+                            if (m_key == "spreads_h1" and o_pt > sp_ref) or (
+                                m_key == "totals_h1"
+                                and ((o_name == "Over" and o_pt < sp_ref) or (o_name == "Under" and o_pt > sp_ref))
+                            ):
+                                h1_stale += 1
+                                if rb["key"] == "pinnacle":
+                                    h1_has_pin = True
+                    h1_ev = 0.0
+                    fair_p = 0.0
+                    q_kelly = 0.0
+                    if h1_fps:
+                        avg_fp = sum(h1_fps) / len(h1_fps)
+                        hr_dec = american_to_decimal(o_price)
+                        fair_p = round(avg_fp * 100.0, 1)
+                        h1_ev = round(((avg_fp * hr_dec) - 1.0) * 100.0, 2)
+                        b_dec = hr_dec - 1.0
+                        full_k = ((b_dec * avg_fp) - (1.0 - avg_fp)) / b_dec if b_dec > 0 else 0.0
+                        q_kelly = round(max(0.0, full_k * 0.25 * 100.0), 1)
+                    if h1_ev >= 1.5 or h1_stale >= 1:
+                        c_score, c_reasons = _score_market_candidate_confidence(
+                            ev_pct=h1_ev,
+                            has_line_edge=h1_stale >= 1,
+                            stale_book_count=h1_stale,
+                            is_pinnacle=h1_has_pin,
+                            n_sharp_books=max(len(h1_fps), h1_stale),
+                            hr_price=o_price,
+                            sport_label=sport_lbl,
+                            market_key=m_key,
+                            line_pt=o_pt,
+                            pillar_weights=pillar_weights,
+                        )
+                        cm_str = ""
+                        pt_fmt = f"{o_pt:+.1f}" if m_key == "spreads_h1" else f"{o_pt}"
+                        h1_pick = f"{o_name} {pt_fmt} 1H ({o_price:+d})" if m_key == "spreads_h1" else f"1H {o_name} {pt_fmt} ({o_price:+d})"
+                        if c_score >= 65:
+                            sc_v, sc_b, sc_t = _format_confidence_meter(c_score)
+                            cm_str = f" [CONFIDENCE METER: {sc_v}% | {sc_b} | {sc_t}]"
+                            if ev_is_today_est:
+                                game_lines.append(
+                                    f"- [{sport_lbl} SHARP QUANT] {ev_slot_tag} ({ev_time_est}) {matchup} -> "
+                                    f"[HRB LIVE] HRB {m_disp} vs Sharp -> "
+                                    f"[CONFIDENCE METER: {sc_v}% | {sc_b} | {sc_t} -> Top Play: {h1_pick} ({', '.join(c_reasons)})]"
+                                )
+                        game_lines.append(
+                            f"- [{sport_key} 1H] {matchup} -> {m_disp} {o_name} {pt_fmt} ({o_price:+d}) "
+                            f"| FairWin: {fair_p}% | EV: +{h1_ev}% | 1/4-Kelly: {q_kelly}%{cm_str}"
+                        )
+                        if mq_entry is not None and c_score > 0:
+                            mq_entry["candidates"].append({
+                                "score": c_score,
+                                "pick": h1_pick,
+                                "market": m_disp,
+                                "reasons": ", ".join(c_reasons),
+                            })
+                continue
+
+            for o in m.get("outcomes", []):
+                player = o.get("description", "")
+                side = o.get("name", "")
+                opp_side = "Under" if side == "Over" else "Over"
+                hr_pt = o.get("point")
+                hr_price = o.get("price")
+                if hr_pt is None or hr_price is None or hr_price < -155 or hr_price > 130:
+                    continue
+
+                p_fps = []
+                stale_books = []
+                has_pin_prop = False
+                best_ref_label = ref_p["key"]
+                best_ref_pt = None
+                best_ref_price = None
+
+                for rb_key, lk in ref_lookups.items():
+                    rv = lk.get((m_key, player, side))
+                    ro_opp = lk.get((m_key, player, opp_side))
+                    if not rv or rv[0] is None or rv[1] is None:
+                        continue
+                    r_pt, r_pr = rv
+                    # Market Width (Hold) Filter: reject wide/illiquid sharp markets (> 9.5% total hold)
+                    if ro_opp and ro_opp[1] is not None:
+                        if (american_to_implied(r_pr) + american_to_implied(ro_opp[1])) > 1.095:
+                            continue
+                    if best_ref_pt is None or rb_key == "pinnacle":
+                        best_ref_label = rb_key
+                        best_ref_pt = r_pt
+                        best_ref_price = r_pr
+
+                    if hr_pt == r_pt and ro_opp and ro_opp[0] == hr_pt and ro_opp[1] is not None:
+                        fp, _, _ = compute_novig_ev(hr_price, r_pr, ro_opp[1])
+                        if fp > 0:
+                            p_fps.append(fp / 100.0)
+                            if rb_key == "pinnacle":
+                                has_pin_prop = True
+                    elif (
+                        ((side == "Over" and hr_pt < r_pt) or (side == "Under" and hr_pt > r_pt))
+                        and hr_price >= (r_pr - 25)
+                    ):
+                        stale_books.append(f"{rb_key}:{r_pt}")
+                        if rb_key == "pinnacle":
+                            has_pin_prop = True
+
+                if best_ref_pt is None:
+                    continue
+
+                prop_ev = 0.0
+                ev_str = ""
+                if p_fps:
+                    avg_fp = sum(p_fps) / len(p_fps)
+                    hr_dec = american_to_decimal(hr_price)
+                    prop_ev = round(((avg_fp * hr_dec) - 1.0) * 100.0, 2)
+                    b_dec = hr_dec - 1.0
+                    full_k = ((b_dec * avg_fp) - (1.0 - avg_fp)) / b_dec if b_dec > 0 else 0.0
+                    q_kelly = round(max(0.0, full_k * 0.25 * 100.0), 1)
+                    if prop_ev >= 2.0:
+                        ev_str = f" | FairWin: {round(avg_fp*100,1)}% | EV: +{prop_ev}% | 1/4-Kelly: {q_kelly}%"
+
+                has_line_edge = len(stale_books) >= 1
+                if has_line_edge or prop_ev >= 2.0:
+                    c_score, c_reasons = _score_market_candidate_confidence(
+                        ev_pct=prop_ev,
+                        has_line_edge=has_line_edge,
+                        stale_book_count=len(stale_books),
+                        is_pinnacle=has_pin_prop,
+                        n_sharp_books=max(len(p_fps), len(stale_books)),
+                        hr_price=hr_price,
+                        sport_label=sport_lbl,
+                        market_key=m_key,
+                        line_pt=hr_pt,
+                        pillar_weights=pillar_weights,
+                    )
+                    # Severe outdoor NFL weather adjustment for Passing Props
+                    if (
+                        c_score > 0
+                        and sport_key == "americanfootball_nfl"
+                        and m_key in ("player_pass_yds", "player_pass_tds")
+                        and mq_entry is not None
+                        and (mq_entry.get("weather") or {}).get("severe")
+                    ):
+                        if side == "Over":
+                            c_score = max(25, c_score - 8)
+                            c_reasons.append("Severe Weather Wind/Precip (-8)")
+                        elif side == "Under":
+                            c_score = min(96, c_score + 6)
+                            c_reasons.append("Severe Weather Wind/Precip (+6)")
+                    cm_str = ""
+                    prop_pick = f"{player} {side} {hr_pt} {m_disp} ({hr_price:+d})"
+                    if c_score >= 65:
+                        sc_v, sc_b, sc_t = _format_confidence_meter(c_score)
+                        cm_str = f" [CONFIDENCE METER: {sc_v}% | {sc_b} | {sc_t}]"
+                        if ev_is_today_est:
+                            prop_lines.append(
+                                f"- [{sport_lbl} SHARP PROP QUANT] {ev_slot_tag} ({ev_time_est}) {matchup} -> "
+                                f"[HRB LIVE] HRB vs {best_ref_label} {best_ref_pt} ({best_ref_price:+d}){ev_str} -> "
+                                f"[CONFIDENCE METER: {sc_v}% | {sc_b} | {sc_t} -> Top Play: {prop_pick} ({', '.join(c_reasons)})]"
+                            )
+                    prop_lines.append(
+                        f"- [{sport_key} PROP] {player} ({matchup}) {m_disp} {side} {hr_pt} ({hr_price:+d}) "
+                        f"vs {best_ref_label} {best_ref_pt} ({best_ref_price:+d}){ev_str}{cm_str}"
+                    )
+                    if mq_entry is not None and c_score > 0:
+                        mq_entry["candidates"].append({
+                            "score": c_score,
+                            "pick": prop_pick,
+                            "market": f"Player Prop ({m_disp})",
+                            "reasons": ", ".join(c_reasons),
+                        })
 
     # Emit Marquee / Primetime Full-Market Best Bets (strictly >= 78% Tier 1 & Tier 2; <78% skipped) at the top
     marquee_summary_lines = _build_marquee_best_bet_lines(marquee_meta)
@@ -1392,6 +1640,21 @@ def _compute_matchup_confidence(
             score -= 5
             reasons.append("Soccer 3-Way Draw Variance Haircut (-5)")
 
+        # Hard Rock Price Tax: downgrade plays where Hard Rock Bet's actual line/juice is materially worse than ESPN/sharp consensus
+        hrb_tax = ex.get("hrb_tax") or {}
+        if hrb_tax.get("matched"):
+            if " ML " in f" {pick_str} ":
+                ml_worse = float((hrb_tax.get("ml_worse_pct") or {}).get(s_abbr, 0.0) or 0.0)
+                if ml_worse >= 3.0:
+                    score -= 6
+                    reasons.append(f"Hard Rock Price Tax +{ml_worse:.1f}% Vig (-6)")
+            else:
+                sp_worse_pts = float((hrb_tax.get("sp_worse_pts") or {}).get(s_abbr, 0.0) or 0.0)
+                sp_worse_pct = float((hrb_tax.get("sp_worse_pct") or {}).get(s_abbr, 0.0) or 0.0)
+                if sp_worse_pts >= 0.5 or sp_worse_pct >= 3.0:
+                    score -= 6
+                    reasons.append("Hard Rock Price Tax (-6)")
+
         # Guardrails: no high tier without an independent edge, and chased steam is strictly PASS
         if indep_edges == 0 and score > 75:
             score = 75
@@ -1426,6 +1689,7 @@ def _compute_total_confidence(
     moneypuck_info=None,
     injury_info=None,
     tags=None,
+    hrb_tax=None,
 ):
     """
     Deterministic 0-99 Confidence Meter for Full-Game Totals (Over / Under) across NBA, NCAAM, NFL, CFB, NHL & Soccer.
@@ -1599,6 +1863,15 @@ def _compute_total_confidence(
             score += 4
             reasons.append("2-Pillar Total Confluence (+4)")
 
+        # Hard Rock Price Tax: downgrade totals where HRB's actual line is >=0.5 pts worse or juice is >=3% worse
+        ht = hrb_tax or {}
+        if ht.get("matched"):
+            w_pts = float(ht.get("tot_over_worse_pts" if is_over else "tot_under_worse_pts", 0.0) or 0.0)
+            w_pct = float(ht.get("tot_over_worse_pct" if is_over else "tot_under_worse_pct", 0.0) or 0.0)
+            if w_pts >= 0.5 or w_pct >= 3.0:
+                score -= 6
+                reasons.append("Hard Rock Price Tax (-6)")
+
         # Guardrails: strictly require >= 2 independent signals to clear Tier 2 (>=78%)
         if indep_edges < 2 and score > 75:
             score = 75
@@ -1614,7 +1887,12 @@ def _compute_total_confidence(
     return best_score, best_pick, best_reasons
 
 
-def fetch_espn_quant_matchups_and_props(return_marquee_meta=False):
+def fetch_espn_quant_matchups_and_props(
+    return_marquee_meta=False,
+    hrb_game_map=None,
+    hrb_prop_map=None,
+    overlay_stats=None,
+):
     """
     100% Free Unlimited Quantitative Engine via ESPN API:
     - Live Spreads, Moneylines, Totals + Opening-to-Current Steam Moves
@@ -1804,7 +2082,7 @@ def fetch_espn_quant_matchups_and_props(return_marquee_meta=False):
 
             # Extract Odds & Opening-to-Current Steam Movement from Scoreboard
             odds_list = comp.get("odds", [])
-            h_ml_close = a_ml_close = None
+            h_ml_close = a_ml_close = d_ml_close = None
             h_sp_close = None
             h_sp_odds = a_sp_odds = None
             t_open = t_close = t_over_odds = t_under_odds = None
@@ -1817,6 +2095,7 @@ def fetch_espn_quant_matchups_and_props(return_marquee_meta=False):
             net_diff_info = {}
             torvik_probs = (None, None)
             moneypuck_info = {}
+            hrb_tax = {}
             if odds_list:
                 od = odds_list[0]
                 details = od.get("details", "")
@@ -1886,6 +2165,81 @@ def fetch_espn_quant_matchups_and_props(return_marquee_meta=False):
                         )
                     else:
                         tags.append(f"[🔥 TOTAL STEAM: Moved {delta_t:.1f} pts toward {dir_lbl} (Open {t_open} -> Now {t_close})]")
+
+            # Live Hard Rock Bet Line Overlay (replaces ESPN BET prices BEFORE EV & Confidence scoring)
+            hrb_ent = _lookup_hrb_game_odds(hrb_game_map, label, a_name, h_name)
+            if hrb_ent:
+                if isinstance(overlay_stats, dict):
+                    overlay_stats["games_matched"] = int(overlay_stats.get("games_matched", 0)) + 1
+
+                espn_h_ml, espn_a_ml = h_ml_close, a_ml_close
+                espn_h_sp, espn_h_sp_odds, espn_a_sp_odds = h_sp_close, h_sp_odds, a_sp_odds
+                espn_t_close, espn_t_over_odds, espn_t_under_odds = t_close, t_over_odds, t_under_odds
+
+                if hrb_ent.get("h_ml") is not None:
+                    h_ml_close = hrb_ent["h_ml"]
+                if hrb_ent.get("a_ml") is not None:
+                    a_ml_close = hrb_ent["a_ml"]
+                if hrb_ent.get("d_ml") is not None:
+                    d_ml_close = hrb_ent["d_ml"]
+                if hrb_ent.get("h_sp") is not None:
+                    h_sp_close = hrb_ent["h_sp"]
+                if hrb_ent.get("h_sp_odds") is not None:
+                    h_sp_odds = hrb_ent["h_sp_odds"]
+                if hrb_ent.get("a_sp_odds") is not None:
+                    a_sp_odds = hrb_ent["a_sp_odds"]
+                if hrb_ent.get("t_line") is not None:
+                    t_close = hrb_ent["t_line"]
+                if hrb_ent.get("t_over_odds") is not None:
+                    t_over_odds = hrb_ent["t_over_odds"]
+                if hrb_ent.get("t_under_odds") is not None:
+                    t_under_odds = hrb_ent["t_under_odds"]
+
+                # Compute per-side Hard Rock Price Tax vs ESPN consensus (positive = HRB is worse for the bettor)
+                def _imp_worse(hrb_o, espn_o):
+                    if hrb_o is None or espn_o is None:
+                        return 0.0
+                    return (american_to_implied(hrb_o) - american_to_implied(espn_o)) * 100.0
+
+                hrb_tax = {
+                    "matched": True,
+                    "ml_worse_pct": {
+                        a_abbr: _imp_worse(a_ml_close, espn_a_ml),
+                        h_abbr: _imp_worse(h_ml_close, espn_h_ml),
+                    },
+                    "sp_worse_pts": {
+                        a_abbr: (h_sp_close - espn_h_sp) if (h_sp_close is not None and espn_h_sp is not None) else 0.0,
+                        h_abbr: (espn_h_sp - h_sp_close) if (h_sp_close is not None and espn_h_sp is not None) else 0.0,
+                    },
+                    "sp_worse_pct": {
+                        a_abbr: _imp_worse(a_sp_odds, espn_a_sp_odds),
+                        h_abbr: _imp_worse(h_sp_odds, espn_h_sp_odds),
+                    },
+                    "tot_over_worse_pts": (t_close - espn_t_close) if (t_close is not None and espn_t_close is not None) else 0.0,
+                    "tot_under_worse_pts": (espn_t_close - t_close) if (t_close is not None and espn_t_close is not None) else 0.0,
+                    "tot_over_worse_pct": _imp_worse(t_over_odds, espn_t_over_odds),
+                    "tot_under_worse_pct": _imp_worse(t_under_odds, espn_t_under_odds),
+                }
+
+                # Replace stale ESPN price lines in odds_summary with live Hard Rock Bet prices
+                odds_summary = [
+                    s for s in odds_summary
+                    if not s.startswith(("Spread:", "ML:", "Spread Prices:", "Total Prices:"))
+                ]
+                hrb_parts = ["[HRB LIVE]"]
+                if h_sp_close is not None and h_sp_odds is not None and a_sp_odds is not None:
+                    hrb_parts.append(
+                        f"Spread: {a_abbr} {-h_sp_close:+.1f} ({a_sp_odds:+d}) / {h_abbr} {h_sp_close:+.1f} ({h_sp_odds:+d})"
+                    )
+                if h_ml_close is not None and a_ml_close is not None:
+                    draw_str = f" / Draw ({d_ml_close:+d})" if d_ml_close is not None else ""
+                    hrb_parts.append(f"ML: {a_abbr} ({a_ml_close:+d}) / {h_abbr} ({h_ml_close:+d}){draw_str}")
+                if t_close is not None:
+                    if t_over_odds is not None and t_under_odds is not None:
+                        hrb_parts.append(f"O/U: {t_close:g} (O {t_over_odds:+d} / U {t_under_odds:+d})")
+                    else:
+                        hrb_parts.append(f"O/U: {t_close:g}")
+                odds_summary.append(" | ".join(hrb_parts))
 
             # Bart Torvik NCAAM Adjusted Efficiency Win Probabilities (Zero per-game network calls!)
             if label == "NCAAM" and torvik_ratings:
@@ -2143,6 +2497,7 @@ def fetch_espn_quant_matchups_and_props(return_marquee_meta=False):
                 "torvik_probs": torvik_probs,
                 "moneypuck_info": moneypuck_info,
                 "density_info": density_info,
+                "hrb_tax": hrb_tax,
             }
             conf_tag = ""
             try:
@@ -2192,6 +2547,7 @@ def fetch_espn_quant_matchups_and_props(return_marquee_meta=False):
                     moneypuck_info=moneypuck_info,
                     injury_info=injury_info,
                     tags=tags,
+                    hrb_tax=hrb_tax,
                 )
             except Exception:
                 tot_score, tot_pick, tot_reasons = 0, "", []
@@ -2453,12 +2809,38 @@ def fetch_espn_quant_matchups_and_props(return_marquee_meta=False):
                             continue
 
                         gl_stats = quant_signals.extract_prop_l10_stats(gamelogs_map.get(ath_id), prop_name)
+                        # Overlay live Hard Rock Bet player prop line & odds BEFORE scoring (per-side, strictly within -150..+120)
+                        hrb_p = (hrb_prop_map or {}).get((label, _norm_player_key(p_name), prop_name))
+                        if hrb_p and isinstance(overlay_stats, dict):
+                            overlay_stats["props_matched"] = int(overlay_stats.get("props_matched", 0)) + 1
+
                         # Strictly score each side with its OWN actual odds & directional shift (never apply Over odds to Under!)
                         side_candidates = []
-                        if over_cur_odds is not None:
-                            side_candidates.append(("Over", over_open_odds, over_cur_odds, max(0.0, over_imp_shift)))
-                        if under_cur_odds is not None:
-                            side_candidates.append(("Under", under_open_odds, under_cur_odds, max(0.0, under_imp_shift)))
+                        if hrb_p and hrb_p.get("over_line") is not None and hrb_p.get("over_odds") is not None:
+                            ho_line, ho_odds = hrb_p["over_line"], hrb_p["over_odds"]
+                            if -150 <= ho_odds <= 120:
+                                o_tax = 0
+                                if (ho_line - cur_line) >= 0.5 or (
+                                    over_cur_odds is not None
+                                    and (american_to_implied(ho_odds) - american_to_implied(over_cur_odds)) * 100.0 >= 3.0
+                                ):
+                                    o_tax = -6
+                                side_candidates.append(("Over", over_open_odds, ho_odds, ho_line, max(0.0, over_imp_shift), True, o_tax))
+                        elif over_cur_odds is not None:
+                            side_candidates.append(("Over", over_open_odds, over_cur_odds, cur_line, max(0.0, over_imp_shift), False, 0))
+
+                        if hrb_p and hrb_p.get("under_line") is not None and hrb_p.get("under_odds") is not None:
+                            hu_line, hu_odds = hrb_p["under_line"], hrb_p["under_odds"]
+                            if -150 <= hu_odds <= 120:
+                                u_tax = 0
+                                if (cur_line - hu_line) >= 0.5 or (
+                                    under_cur_odds is not None
+                                    and (american_to_implied(hu_odds) - american_to_implied(under_cur_odds)) * 100.0 >= 3.0
+                                ):
+                                    u_tax = -6
+                                side_candidates.append(("Under", under_open_odds, hu_odds, hu_line, max(0.0, under_imp_shift), True, u_tax))
+                        elif under_cur_odds is not None:
+                            side_candidates.append(("Under", under_open_odds, under_cur_odds, cur_line, max(0.0, under_imp_shift), False, 0))
 
                         best_p_sc = 0
                         best_p_res = []
@@ -2466,13 +2848,15 @@ def fetch_espn_quant_matchups_and_props(return_marquee_meta=False):
                         best_p_ver = False
                         best_open_o = None
                         best_cur_o = None
+                        best_cur_line = cur_line
                         best_imp_s = 0.0
-                        for d_opt, s_open_o, s_cur_o, s_imp_s in side_candidates:
+                        best_is_hrb = False
+                        for d_opt, s_open_o, s_cur_o, s_cur_line, s_imp_s, s_is_hrb, s_tax_pen in side_candidates:
                             sc_i, rs_i, ver_i = quant_signals.score_quant_player_prop(
                                 label=label,
                                 prop_name=prop_name,
                                 dir_side=d_opt,
-                                cur_line=cur_line,
+                                cur_line=s_cur_line,
                                 cur_odds=s_cur_o,
                                 imp_shift=s_imp_s,
                                 gamelog_stats=gl_stats,
@@ -2482,6 +2866,10 @@ def fetch_espn_quant_matchups_and_props(return_marquee_meta=False):
                                 weather_info=weather_info,
                                 pillar_weights=pillar_weights,
                             )
+                            if s_tax_pen < 0 and sc_i > 0:
+                                sc_i = max(25, sc_i + s_tax_pen)
+                                rs_i = list(rs_i) + ["Hard Rock Price Tax (-6)"]
+                                ver_i = bool(ver_i) and (sc_i >= 78)
                             if sc_i > best_p_sc:
                                 best_p_sc = sc_i
                                 best_p_res = rs_i
@@ -2489,17 +2877,19 @@ def fetch_espn_quant_matchups_and_props(return_marquee_meta=False):
                                 best_p_ver = ver_i
                                 best_open_o = s_open_o
                                 best_cur_o = s_cur_o
+                                best_cur_line = s_cur_line
                                 best_imp_s = s_imp_s
+                                best_is_hrb = s_is_hrb
 
                         if best_cur_o is not None and best_p_sc >= 78 and best_p_ver:
-                            scored_props.append((best_p_sc, True, p_name, prop_name, best_p_dir, open_line, cur_line, best_open_o, best_cur_o, best_p_res))
+                            scored_props.append((best_p_sc, True, p_name, prop_name, best_p_dir, open_line, best_cur_line, best_open_o, best_cur_o, best_p_res, best_is_hrb))
                         elif best_cur_o is not None and 3.0 <= best_imp_s < 7.0 and best_p_sc >= 65:
-                            scored_props.append((best_p_sc, False, p_name, prop_name, best_p_dir, open_line, cur_line, best_open_o, best_cur_o, best_p_res))
+                            scored_props.append((best_p_sc, False, p_name, prop_name, best_p_dir, open_line, best_cur_line, best_open_o, best_cur_o, best_p_res, best_is_hrb))
 
                     scored_props.sort(key=lambda x: (1 if x[1] else 0, x[0]), reverse=True)
                     ver_emitted = 0
                     watch_emitted = 0
-                    for p_score, is_ver, p_name, prop_name, dir_side, open_line, cur_line, open_odds, cur_odds, p_reasons in scored_props:
+                    for p_score, is_ver, p_name, prop_name, dir_side, open_line, cur_line, open_odds, cur_odds, p_reasons, is_hrb in scored_props:
                         if is_ver:
                             if ver_emitted >= 2:
                                 continue
@@ -2512,10 +2902,11 @@ def fetch_espn_quant_matchups_and_props(return_marquee_meta=False):
                         clean_pn = prop_name.replace("Total ", "")
                         ver_tag = "[QUANT PROP VERIFIED] " if is_ver else ""
                         open_txt = f"[Open {open_line} ({open_odds:+d}) -> Now {cur_line} ({cur_odds:+d})] " if open_odds is not None else ""
+                        hrb_suffix = " [HRB LIVE]" if is_hrb else ""
                         quant_props.append(
                             f"- [{label} PROP STEAM] {slot_tag} ({time_est_str}) {p_name} ({matchup}) {clean_pn} {dir_side} {cur_line:g} ({cur_odds:+d}) "
                             f"{ver_tag}{open_txt}"
-                            f"[CONFIDENCE METER: {ps_val}% | {ps_bar} | {ps_tier} -> Top Play: {p_name} {dir_side} {cur_line:g} {clean_pn} ({cur_odds:+d}) ({', '.join(p_reasons)})]"
+                            f"[CONFIDENCE METER: {ps_val}% | {ps_bar} | {ps_tier} -> Top Play: {p_name} {dir_side} {cur_line:g} {clean_pn} ({cur_odds:+d}) ({', '.join(p_reasons)})]{hrb_suffix}"
                         )
                         if is_marquee and is_ver:
                             mq_key = f"{label}:{matchup}"
