@@ -108,7 +108,7 @@ SOCCER_BIG_CLUBS = {
     "aston villa", "real madrid", "barcelona", "atletico madrid", "atlético madrid",
 }
 
-SHARP_BOOK_KEYS = ["pinnacle", "lowvig", "bookmaker", "fanduel", "draftkings", "betmgm", "caesars"]
+SHARP_BOOK_KEYS = ["pinnacle", "lowvig", "betonlineag", "fanduel", "draftkings", "betmgm"]
 
 ESPN_ENDPOINTS = {
     "NBA": {
@@ -455,6 +455,14 @@ def _fetch_hrb_bulk_and_prop_overlay(now_utc, cutoff_utc, est_today_str):
                 ]
                 if not upcoming:
                     continue
+            elif ev_check_resp.status_code in (404, 422):
+                # Sport out of season / unavailable — skip without calling /odds/
+                continue
+            elif ev_check_resp.status_code in (401, 429):
+                err_msg = f"- [{sport_key}] Odds API events auth/quota HTTP {ev_check_resp.status_code}: {str(getattr(ev_check_resp, 'text', ''))[:140]}"
+                print(err_msg)
+                fetch_errors.append(err_msg)
+                break
         except Exception:
             pass
 
@@ -474,6 +482,11 @@ def _fetch_hrb_bulk_and_prop_overlay(now_utc, cutoff_utc, est_today_str):
                 except Exception:
                     pass
             if resp.status_code != 200:
+                err_msg = f"- [{sport_key}] Odds API bulk HTTP {resp.status_code}: {str(getattr(resp, 'text', ''))[:160]}"
+                print(err_msg)
+                fetch_errors.append(err_msg)
+                if resp.status_code in (401, 429):
+                    break
                 continue
             games = resp.json() or []
             bulk_cache.append((sport_key, sport_lbl, games))
@@ -536,6 +549,12 @@ def _fetch_hrb_bulk_and_prop_overlay(now_utc, cutoff_utc, est_today_str):
                         except Exception:
                             pass
                     if p_resp.status_code != 200:
+                        err_msg = f"- [{sport_key} PROP] Odds API event HTTP {p_resp.status_code}: {str(getattr(p_resp, 'text', ''))[:140]}"
+                        print(err_msg)
+                        fetch_errors.append(err_msg)
+                        if p_resp.status_code in (401, 429):
+                            rem_quota = 0
+                            break
                         continue
                     p_data = p_resp.json() or {}
                     prop_event_cache.append((sport_key, sport_lbl, ev_id, away, home, ev_slot_tag, ev_time_est, ev_is_today_est, p_data))
