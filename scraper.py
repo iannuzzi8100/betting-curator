@@ -17,7 +17,7 @@ ODDS_API_KEY = os.environ.get("ODDS_API_KEY", "")
 INTEL_DOC_ID = os.environ.get("INTEL_DOC_ID") or "1vTMvUyr_DABrrzVBU7ah1A8RYn9-sfO1Uu-0Syk2jnU"
 GCP_SA_JSON = os.environ.get("GCP_SERVICE_ACCOUNT_JSON") or os.environ.get("GCP_SA_KEY") or ""
 
-# Expanded to include high-edge European soccer (EPL, UCL, La Liga) & tennis alongside core US sports
+# Expanded to include high-edge European soccer (EPL, UCL, UEL, La Liga, Serie A, Bundesliga, Ligue 1) & tennis alongside core US sports
 SPORTS_ODDS_KEYS = [
     "basketball_nba",
     "icehockey_nhl",
@@ -26,7 +26,11 @@ SPORTS_ODDS_KEYS = [
     "americanfootball_nfl",
     "soccer_epl",
     "soccer_uefa_champs_league",
+    "soccer_uefa_europa_league",
     "soccer_spain_la_liga",
+    "soccer_italy_serie_a",
+    "soccer_germany_bundesliga",
+    "soccer_france_ligue_one",
     "tennis_atp_finals",
     "tennis_wta_finals",
 ]
@@ -40,7 +44,11 @@ MARKETS_BY_SPORT = {
     "americanfootball_nfl": "h2h,spreads,totals",
     "soccer_epl": "h2h,totals",
     "soccer_uefa_champs_league": "h2h,totals",
+    "soccer_uefa_europa_league": "h2h,totals",
     "soccer_spain_la_liga": "h2h,totals",
+    "soccer_italy_serie_a": "h2h,totals",
+    "soccer_germany_bundesliga": "h2h,totals",
+    "soccer_france_ligue_one": "h2h,totals",
     "tennis_atp_finals": "h2h",
     "tennis_wta_finals": "h2h",
 }
@@ -62,8 +70,14 @@ SPORT_KEY_TO_LABEL = {
     "americanfootball_nfl": "NFL",
     "soccer_epl": "EPL",
     "soccer_uefa_champs_league": "UCL",
+    "soccer_uefa_europa_league": "UEL",
     "soccer_spain_la_liga": "LALIGA",
+    "soccer_italy_serie_a": "SERIEA",
+    "soccer_germany_bundesliga": "BUNDESLIGA",
+    "soccer_france_ligue_one": "LIGUE1",
 }
+
+SOCCER_LABELS = ("EPL", "UCL", "UEL", "LALIGA", "SERIEA", "BUNDESLIGA", "LIGUE1")
 
 PROP_MARKET_LABELS = {
     "spreads_h1": "1H Spread",
@@ -106,6 +120,9 @@ SOCCER_BIG_CLUBS = {
     "arsenal", "liverpool", "manchester city", "manchester united",
     "chelsea", "tottenham", "tottenham hotspur", "newcastle", "newcastle united",
     "aston villa", "real madrid", "barcelona", "atletico madrid", "atlético madrid",
+    "inter", "inter milan", "ac milan", "juventus", "napoli", "as roma", "atalanta",
+    "bayern munich", "borussia dortmund", "bayer leverkusen", "rb leipzig",
+    "paris saint-germain", "psg", "marseille", "monaco", "lyon",
 }
 
 SHARP_BOOK_KEYS = ["pinnacle", "lowvig", "betonlineag", "fanduel", "draftkings", "betmgm"]
@@ -142,9 +159,25 @@ ESPN_ENDPOINTS = {
         "scoreboard": "https://site.api.espn.com/apis/site/v2/sports/soccer/uefa.champions/scoreboard",
         "news": "https://site.api.espn.com/apis/site/v2/sports/soccer/uefa.champions/news",
     },
+    "UEL": {
+        "scoreboard": "https://site.api.espn.com/apis/site/v2/sports/soccer/uefa.europa/scoreboard",
+        "news": "https://site.api.espn.com/apis/site/v2/sports/soccer/uefa.europa/news",
+    },
     "LALIGA": {
         "scoreboard": "https://site.api.espn.com/apis/site/v2/sports/soccer/esp.1/scoreboard",
         "news": "https://site.api.espn.com/apis/site/v2/sports/soccer/esp.1/news",
+    },
+    "SERIEA": {
+        "scoreboard": "https://site.api.espn.com/apis/site/v2/sports/soccer/ita.1/scoreboard",
+        "news": "https://site.api.espn.com/apis/site/v2/sports/soccer/ita.1/news",
+    },
+    "BUNDESLIGA": {
+        "scoreboard": "https://site.api.espn.com/apis/site/v2/sports/soccer/ger.1/scoreboard",
+        "news": "https://site.api.espn.com/apis/site/v2/sports/soccer/ger.1/news",
+    },
+    "LIGUE1": {
+        "scoreboard": "https://site.api.espn.com/apis/site/v2/sports/soccer/fra.1/scoreboard",
+        "news": "https://site.api.espn.com/apis/site/v2/sports/soccer/fra.1/news",
     },
 }
 
@@ -622,6 +655,23 @@ def fetch_hardrock_odds_and_props():
     print(quota_banner)
     game_lines.append(quota_banner)
     game_lines.extend(fetch_errors)
+    try:
+        est_now_str = now_utc.astimezone(datetime.timezone(datetime.timedelta(hours=-5))).strftime("%Y-%m-%d %I:%M %p EST")
+        status_payload = {
+            "updated_at": est_now_str,
+            "key_configured": bool(ODDS_API_KEY),
+            "remaining_credits": rem_quota,
+            "games_matched": int(overlay_stats.get("games_matched", 0)),
+            "games_total": int(hrb_total_games),
+            "props_matched": int(overlay_stats.get("props_matched", 0)),
+            "props_total": int(len(hrb_prop_map)),
+            "last_error": fetch_errors[0].lstrip("- ").strip() if fetch_errors else "",
+            "banner": quota_banner.lstrip("- ").strip(),
+        }
+        with open(".odds_api_status.json", "w", encoding="utf-8") as sf:
+            json.dump(status_payload, sf, indent=2)
+    except Exception:
+        pass
 
     # 4. Score cached Odds API Bulk Sharp +EV / Stale Line / Marquee candidates (0 extra network calls)
     for sport_key, sport_lbl, games in bulk_cache:
@@ -1152,10 +1202,10 @@ def _detect_marquee_game(label, event, comp, home, away, dt_est=None):
             return True, f"Contender Matchup ({a_rec} vs {h_rec})"
         return False, ""
 
-    if lbl == "UCL":
-        return True, "UEFA Champions League"
+    if lbl in ("UCL", "UEL"):
+        return True, "UEFA Champions League" if lbl == "UCL" else "UEFA Europa League"
 
-    if lbl in ("EPL", "LALIGA"):
+    if lbl in ("EPL", "LALIGA", "SERIEA", "BUNDESLIGA", "LIGUE1"):
         h_low = h_name.lower()
         a_low = a_name.lower()
         h_big = any(c in h_low for c in SOCCER_BIG_CLUBS)
@@ -1259,7 +1309,7 @@ def _score_market_candidate_confidence(
 
     sp_u = str(sport_label or "").upper()
     if market_key == "spreads" and line_pt is not None and line_pt <= -1.5 and hr_price < 100:
-        if sp_u in ("EPL", "UCL", "LALIGA"):
+        if sp_u in SOCCER_LABELS:
             score -= 8
             reasons.append("Soccer -1.5 Minus-Money Handicap Penalty (-8)")
         elif sp_u == "NHL":
@@ -1415,7 +1465,7 @@ def _compute_matchup_confidence(
                 else:
                     score += 2
                     reasons.append("NHL -1.5 Plus-Money Puckline (+2)")
-            elif label in ("EPL", "UCL", "LALIGA") and s_sp is not None and s_sp <= -1.5:
+            elif label in SOCCER_LABELS and s_sp is not None and s_sp <= -1.5:
                 if s_sp_odds is not None and s_sp_odds < 100:
                     score -= 8
                     reasons.append("Soccer -1.5 Minus-Money Handicap Penalty (-8)")
@@ -1655,7 +1705,7 @@ def _compute_matchup_confidence(
         if label == "NHL":
             score -= 5
             reasons.append("NHL High-Variance Haircut (-5)")
-        elif label in ("EPL", "UCL", "LALIGA"):
+        elif label in SOCCER_LABELS:
             score -= 5
             reasons.append("Soccer 3-Way Draw Variance Haircut (-5)")
 
@@ -1724,7 +1774,7 @@ def _compute_total_confidence(
         return 0, "", []
 
     lbl = str(label or "").upper()
-    is_low_scoring = lbl in ("NHL", "EPL", "UCL", "LALIGA")
+    is_low_scoring = lbl == "NHL" or lbl in SOCCER_LABELS
     is_fb = lbl in ("NFL", "CFB")
     o_odds = t_over_odds if t_over_odds is not None else -110
     u_odds = t_under_odds if t_under_odds is not None else -110
@@ -1932,7 +1982,11 @@ def fetch_espn_quant_matchups_and_props(
     all_league_configs = [
         ("EPL", "soccer", "eng.1", None),
         ("UCL", "soccer", "uefa.champions", None),
+        ("UEL", "soccer", "uefa.europa", None),
         ("LALIGA", "soccer", "esp.1", None),
+        ("SERIEA", "soccer", "ita.1", None),
+        ("BUNDESLIGA", "soccer", "ger.1", None),
+        ("LIGUE1", "soccer", "fra.1", None),
         ("CFB", "football", "college-football", "80"),  # Division I FBS
         ("CFB", "football", "college-football", "81"),  # Division I FCS (lined games)
         ("NFL", "football", "nfl", None),
@@ -1940,11 +1994,11 @@ def fetch_espn_quant_matchups_and_props(
         ("NHL", "hockey", "nhl", None),
         ("NCAAM", "basketball", "mens-college-basketball", "50"),
     ]
-    soccer_labels = ("EPL", "UCL", "LALIGA")
+    soccer_labels = SOCCER_LABELS
 
     # Always scan ALL active leagues 7 days a week — never block a sport on weekends
     league_configs = all_league_configs
-    quant_games.append("- [SLATE MODE] ALL-LEAGUE BEST-EV MODE ACTIVE (Scanning CFB FBS/FCS, NFL, NBA, NHL, NCAAM, EPL, UCL, La Liga)")
+    quant_games.append("- [SLATE MODE] ALL-LEAGUE BEST-EV MODE ACTIVE (Scanning CFB FBS/FCS, NFL, NBA, NHL, NCAAM, EPL, UCL, UEL, La Liga, Serie A, Bundesliga, Ligue 1)")
 
     athlete_cache = {}
     seen_event_ids = set()
@@ -1980,7 +2034,7 @@ def fetch_espn_quant_matchups_and_props(
         except Exception:
             continue
 
-        max_events = 65 if label == "CFB" else (45 if label == "NCAAM" else (25 if label in ("NFL", *soccer_labels) else 25))
+        max_events = 65 if label == "CFB" else (80 if label == "NCAAM" else (25 if label in ("NFL", *soccer_labels) else 25))
         eligible_events = []
         for e in events:
             eid = str(e.get("id", ""))
@@ -1989,7 +2043,7 @@ def fetch_espn_quant_matchups_and_props(
             if e.get("status", {}).get("type", {}).get("state", "") in ("in", "post"):
                 continue
             # Skip unlined FCS / mid-major NCAAM games so we only score bettable markets
-            if groups == "81" and not ((e.get("competitions") or [{}])[0].get("odds")):
+            if groups in ("81", "50") and not ((e.get("competitions") or [{}])[0].get("odds")):
                 continue
             eligible_events.append(e)
             if len(eligible_events) >= max_events:
@@ -2782,10 +2836,10 @@ def fetch_espn_quant_matchups_and_props(
                         )
 
                     raw_cands.sort(key=lambda x: x[0], reverse=True)
-                    top_cands = raw_cands[:10]
+                    top_cands = raw_cands[:25]
                     if top_cands:
                         gamelogs_map = quant_signals.prefetch_espn_player_gamelogs(
-                            sport, league, [c[1] for c in top_cands], max_workers=6
+                            sport, league, [c[1] for c in top_cands], max_workers=10
                         )
                     else:
                         gamelogs_map = {}
@@ -2910,7 +2964,7 @@ def fetch_espn_quant_matchups_and_props(
                     watch_emitted = 0
                     for p_score, is_ver, p_name, prop_name, dir_side, open_line, cur_line, open_odds, cur_odds, p_reasons, is_hrb in scored_props:
                         if is_ver:
-                            if ver_emitted >= 2:
+                            if ver_emitted >= 3:
                                 continue
                             ver_emitted += 1
                         else:

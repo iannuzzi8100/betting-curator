@@ -121,7 +121,7 @@ def _calc_half_kelly_target(pick_txt, sport_txt, conf_pct, odds_i, eff_br, is_dr
     is_ml = bool(re.search(r"\b(ml|moneyline|to\s+win)\b", pk_u, flags=re.I)) and not bool(
         re.search(r"\b(over|under)\s+\d", pk_u, flags=re.I)
     )
-    is_high_var = sp_u in ("NHL", "EPL", "UCL", "LALIGA")
+    is_high_var = sp_u in ("NHL", "EPL", "UCL", "UEL", "LALIGA", "SERIEA", "BUNDESLIGA", "LIGUE1")
     if is_high_var:
         k_mult = 0.30
     elif is_ml:
@@ -277,9 +277,9 @@ def run_argon_curation(today_str, summary_block, recent_bets, rules_text, audit_
     dow = est_now.weekday()
     league_rule = (
         "**ALL-LEAGUE BEST-EV TIME-SLOT MODE (7 DAYS A WEEK — NEVER BLOCK A SPORT):** Pick the highest-conviction plays across EVERY active league today "
-        "(CFB FBS/FCS, NFL, NBA, NHL, NCAAM, EPL, UCL, LALIGA, MLB) — staggered across every remaining ~3-hour betting window "
+        "(CFB FBS/FCS, NFL, NBA, NHL, NCAAM, EPL, UCL, UEL, LALIGA, SERIEA, BUNDESLIGA, LIGUE1, MLB) — staggered across every remaining ~3-hour betting window "
         "so each window settles and compounds the resulting bankroll into the next window. "
-        "Use exact league tags `UCL` for UEFA Champions League and `LALIGA` for Spanish La Liga."
+        "Use exact league tags `UCL`, `UEL`, `LALIGA`, `SERIEA`, `BUNDESLIGA`, `LIGUE1`."
     )
     slate_header_tag = "All-League Confidence Meter Time-Slot Slate"
 
@@ -444,7 +444,7 @@ def _extract_intel_confidence_index(intel_text):
             continue
         score_i = min(99, int(m_cm.group(1)))
         m_sp = re.search(
-            r"\[(CFB|NCAAF|NFL|NBA|NCAAM|NCAAB|CBB|NHL|MLB|EPL|UCL|LALIGA|LA LIGA)\b",
+            r"\[(CFB|NCAAF|NFL|NBA|NCAAM|NCAAB|CBB|NHL|MLB|EPL|UCL|UEL|LALIGA|LA LIGA|SERIEA|BUNDESLIGA|LIGUE1)\b",
             ln,
             flags=re.I,
         )
@@ -552,7 +552,7 @@ def _filter_and_size_gemini_slate(txt, ledger_meta, intel_text=""):
 
         # Extract sport
         sport = ""
-        m_sp = re.search(r"[\(\[•]\s*(CFB|NCAAF|NFL|NBA|NCAAM|NCAAB|CBB|NHL|MLB|EPL|UCL|LALIGA|LA LIGA|SOCCER)\s*[\)\]]", clean_hl, flags=re.I)
+        m_sp = re.search(r"[\(\[•]\s*(CFB|NCAAF|NFL|NBA|NCAAM|NCAAB|CBB|NHL|MLB|EPL|UCL|UEL|LALIGA|LA LIGA|SERIEA|BUNDESLIGA|LIGUE1|SOCCER)\s*[\)\]]", clean_hl, flags=re.I)
         if m_sp:
             sport = m_sp.group(1).strip().upper()
             if sport in ("CBB", "NCAAB"):
@@ -754,9 +754,11 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
         gl_m = re.search(r"\|\s*Game & Line:\s*(.+)$", rest_body)
         game_line = f"{mq_reason} | {gl_m.group(1).strip()}" if gl_m else f"{mq_reason} | {matchup}"
         mk_key = f"{league}:{' '.join(matchup.lower().split())}"
-        if mk_key in seen_matchups:
+        mq_bucket = "prop" if _is_player_prop_pick(pick_str, rest_body) else "game"
+        bk_key = (mk_key, mq_bucket)
+        if bk_key in seen_matchups:
             continue
-        seen_matchups.add(mk_key)
+        seen_matchups.add(bk_key)
 
         candidates.append({
             "win_num": win_num,
@@ -764,6 +766,7 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
             "time_est": time_est,
             "league": league,
             "matchup": matchup,
+            "mkt_bucket": mq_bucket,
             "pick": pick_str,
             "conf_pct": conf_pct,
             "tier": tier_txt,
@@ -772,11 +775,11 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
             "is_marquee": True,
         })
 
-    # Pass 2: Parse standard [LEAGUE QUANT], [LEAGUE TOTAL QUANT], and [QUANT PROP VERIFIED] lines (strictly Tier 1 & Tier 2 >= 78% only)
-    # Collect per-matchup best play across Side, Game Total, and Verified Player Prop so every game surfaces its strongest 78%+ edge.
+    # Pass 2: Parse standard [LEAGUE QUANT], [LEAGUE TOTAL QUANT], [SHARP QUANT], and [QUANT PROP VERIFIED] lines (strictly >= 78%)
+    # Allow up to 2 independent market buckets per game: 1 Game Market (best of Side/Total/1H) + 1 uncorrelated Player Prop.
     per_game_best = {}
-    for mk_k in seen_matchups:
-        per_game_best[mk_k] = 999  # Marquee Pass 1 takes priority
+    for bk_k in seen_matchups:
+        per_game_best[bk_k] = 999  # Marquee Pass 1 takes priority within its bucket
 
     for ln in (intel_text or "").splitlines():
         if "[CONFIDENCE METER:" not in ln:
@@ -834,16 +837,21 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
             if t_min < now_min - 5:
                 continue
             mk_key = f"{league}:{' '.join(matchup.lower().split())}"
-            if per_game_best.get(mk_key, -1) >= conf_pct:
+            bk_key = (mk_key, "prop")
+            if per_game_best.get(bk_key, -1) >= conf_pct:
                 continue
-            per_game_best[mk_key] = conf_pct
-            candidates = [c for c in candidates if f"{c['league']}:{' '.join(c['matchup'].lower().split())}" != mk_key]
+            per_game_best[bk_key] = conf_pct
+            candidates = [
+                c for c in candidates
+                if (f"{c['league']}:{' '.join(c['matchup'].lower().split())}", c.get("mkt_bucket", "game")) != bk_key
+            ]
             candidates.append({
                 "win_num": win_num,
                 "t_min": t_min,
                 "time_est": time_est,
                 "league": league,
                 "matchup": matchup,
+                "mkt_bucket": "prop",
                 "pick": pick_str,
                 "conf_pct": conf_pct,
                 "tier": tier_txt,
@@ -915,8 +923,10 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
         matchup = matchup_and_rec[: rec_m.start()].strip() if rec_m else matchup_and_rec
         rec_raw = rec_m.group(1).strip() if rec_m else ""
         mk_key = f"{league}:{' '.join(matchup.lower().split())}"
+        mkt_bucket = "prop" if is_sharp_prop_q else "game"
+        bk_key = (mk_key, mkt_bucket)
         eff_rank = conf_pct + (0.5 if is_sharp_q else 0.0)
-        if per_game_best.get(mk_key, -1) >= eff_rank:
+        if per_game_best.get(bk_key, -1) >= eff_rank:
             continue
 
         if "@" in matchup and not is_total_q and not is_sharp_prop_q:
@@ -934,8 +944,11 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
         if t_min < now_min - 5:
             continue
 
-        per_game_best[mk_key] = eff_rank
-        candidates = [c for c in candidates if f"{c['league']}:{' '.join(c['matchup'].lower().split())}" != mk_key]
+        per_game_best[bk_key] = eff_rank
+        candidates = [
+            c for c in candidates
+            if (f"{c['league']}:{' '.join(c['matchup'].lower().split())}", c.get("mkt_bucket", "game")) != bk_key
+        ]
         odds_part = rest_body.split("->")[0].strip()
         game_line = f"{matchup_and_rec} | {odds_part}"
         candidates.append({
@@ -944,6 +957,7 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
             "time_est": time_est,
             "league": league,
             "matchup": matchup,
+            "mkt_bucket": mkt_bucket,
             "pick": pick_str,
             "conf_pct": conf_pct,
             "tier": tier_txt,
@@ -958,8 +972,8 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
 
     # Smart Wager Engine: Calibrated Fractional Kelly + 1U=5% BR + 35% single / 80% concurrent overlap cap + Drawdown & $1,000 Goal-Lock Brakes
     def _sport_dur_min(sp_lbl):
-        u = (sp_lbl or "").upper()
-        if u in ("EPL", "UCL", "LALIGA", "SOCCER"):
+        u = str(sp_lbl or "").upper()
+        if u in ("EPL", "UCL", "UEL", "LALIGA", "SERIEA", "BUNDESLIGA", "LIGUE1", "SOCCER"):
             return 120
         if u == "NCAAM":
             return 130
@@ -1502,7 +1516,7 @@ def format_telegram_slate(curated_message, ledger_meta=None, today_str=None):
     def _dur_min(sp, sel_txt=""):
         u = str(sp or "").upper()
         mins = 165
-        if u in ("EPL", "UCL", "LALIGA", "SOCCER"):
+        if u in ("EPL", "UCL", "UEL", "LALIGA", "SERIEA", "BUNDESLIGA", "LIGUE1", "SOCCER"):
             mins = 120
         elif u in ("NCAAM", "CBB", "NCAAB"):
             mins = 135
@@ -1570,7 +1584,7 @@ def format_telegram_slate(curated_message, ledger_meta=None, today_str=None):
             continue
 
         # Extract league, odds, and start time for exact Smart Wager Engine sizing
-        sp_m = re.search(r"\((NCAAM|CBB|NCAAB|NBA|NHL|NFL|CFB|NCAAF|EPL|UCL|LALIGA|MLB|SOCCER)\)", header_seg, flags=re.I)
+        sp_m = re.search(r"\((NCAAM|CBB|NCAAB|NBA|NHL|NFL|CFB|NCAAF|EPL|UCL|UEL|LALIGA|SERIEA|BUNDESLIGA|LIGUE1|MLB|SOCCER)\)", header_seg, flags=re.I)
         sport = sp_m.group(1).upper() if sp_m else ""
         if sport in ("CBB", "NCAAB"):
             sport = "NCAAM"

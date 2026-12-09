@@ -56,7 +56,11 @@ ESPN_LEAGUES = {
     "MLB": {"path": "baseball/mlb", "groups": None},
     "EPL": {"path": "soccer/eng.1", "groups": None},
     "UCL": {"path": "soccer/uefa.champions", "groups": None},
+    "UEL": {"path": "soccer/uefa.europa", "groups": None},
     "LALIGA": {"path": "soccer/esp.1", "groups": None},
+    "SERIEA": {"path": "soccer/ita.1", "groups": None},
+    "BUNDESLIGA": {"path": "soccer/ger.1", "groups": None},
+    "LIGUE1": {"path": "soccer/fra.1", "groups": None},
 }
 
 _ASCII_TRANS = str.maketrans({
@@ -82,6 +86,14 @@ def _canonical_sport(raw_sport):
         return "NCAAM"
     if sp in ("LA LIGA", "LA_LIGA", "SPANISH LA LIGA"):
         return "LALIGA"
+    if sp in ("SERIE A", "SERIE_A", "ITALIAN SERIE A", "ITA.1"):
+        return "SERIEA"
+    if sp in ("BUNDESLIGA", "GERMAN BUNDESLIGA", "GER.1"):
+        return "BUNDESLIGA"
+    if sp in ("LIGUE 1", "LIGUE_1", "FRENCH LIGUE 1", "FRA.1"):
+        return "LIGUE1"
+    if sp in ("EUROPA LEAGUE", "UEFA EUROPA LEAGUE", "UEFA.EUROPA"):
+        return "UEL"
     if sp in ("CHAMPIONS LEAGUE", "UEFA CHAMPIONS LEAGUE"):
         return "UCL"
     if sp in ("PREMIER LEAGUE", "ENGLISH PREMIER LEAGUE"):
@@ -601,7 +613,7 @@ def _grade_straight_bet_deterministic(bet, final_games):
 
     # 2. Moneyline / PK
     if re.search(r"\b(?:ml|moneyline|to\s+win)\b", sel_clean, flags=re.I):
-        is_soccer = sp in ("EPL", "UCL", "LALIGA", "SOCCER") or matched_game.get("league") in ("EPL", "UCL", "LALIGA")
+        is_soccer = sp in ("EPL", "UCL", "UEL", "LALIGA", "SERIEA", "BUNDESLIGA", "LIGUE1", "SOCCER") or matched_game.get("league") in ("EPL", "UCL", "UEL", "LALIGA", "SERIEA", "BUNDESLIGA", "LIGUE1")
         if my_sc > opp_sc:
             res = "Won"
         elif my_sc == opp_sc and not is_soccer:
@@ -1273,7 +1285,7 @@ def recalculate_remaining_curated_bets(workbook, all_values=None):
         if not core or len(core) < 2:
             continue
 
-        m_sp = re.search(r"[\(\[•]\s*(CFB|NCAAF|NFL|NBA|NCAAM|NCAAB|CBB|NHL|MLB|EPL|UCL|LALIGA|LA LIGA|SOCCER)\s*[\)\]]", pr["clean_body"], flags=re.I)
+        m_sp = re.search(r"[\(\[•]\s*(CFB|NCAAF|NFL|NBA|NCAAM|NCAAB|CBB|NHL|MLB|EPL|UCL|UEL|LALIGA|LA LIGA|SERIEA|BUNDESLIGA|LIGUE1|SOCCER)\s*[\)\]]", pr["clean_body"], flags=re.I)
         pr_sport = _canonical_sport(m_sp.group(1)) if m_sp else ""
         core_re = re.compile(rf"\b{re.escape(core)}\b")
 
@@ -1468,7 +1480,7 @@ def _parse_curated_play_line(raw_title, sub_bullets, row_date):
             selection_chunk = parts[1]
             # Extract sport from "(CFB)" or "[... • CFB]" in header
             m_sp = re.search(
-                r"[\(\[•]\s*(CFB|NCAAF|NFL|NBA|NCAAM|NCAAB|CBB|NHL|MLB|EPL|UCL|LALIGA|LA LIGA|SOCCER)\s*[\)\]]",
+                r"[\(\[•]\s*(CFB|NCAAF|NFL|NBA|NCAAM|NCAAB|CBB|NHL|MLB|EPL|UCL|UEL|LALIGA|LA LIGA|SERIEA|BUNDESLIGA|LIGUE1|SOCCER)\s*[\)\]]",
                 head_part,
                 flags=re.I,
             )
@@ -1477,7 +1489,7 @@ def _parse_curated_play_line(raw_title, sub_bullets, row_date):
             # Extract matchup after bullet/time
             m_clean = re.sub(r"^\[[^\]]+\]\s*", "", head_part).strip()
             m_clean = re.sub(r"^\d{1,2}:\d{2}\s*[AP]M\s*EST\s*[•\-|]?\s*", "", m_clean, flags=re.I).strip()
-            m_clean = re.sub(r"\s*\((?:CFB|NCAAF|NFL|NBA|NCAAM|NCAAB|CBB|NHL|MLB|EPL|UCL|LALIGA|LA LIGA|SOCCER)\)\s*$", "", m_clean, flags=re.I).strip()
+            m_clean = re.sub(r"\s*\((?:CFB|NCAAF|NFL|NBA|NCAAM|NCAAB|CBB|NHL|MLB|EPL|UCL|UEL|LALIGA|LA LIGA|SERIEA|BUNDESLIGA|LIGUE1|SOCCER)\)\s*$", "", m_clean, flags=re.I).strip()
             if "@" in m_clean or " vs " in m_clean.lower():
                 matchup = m_clean
     else:
@@ -1487,7 +1499,7 @@ def _parse_curated_play_line(raw_title, sub_bullets, row_date):
             hdr = m_br.group(1)
             selection_chunk = m_br.group(2).strip()
             m_sp = re.search(
-                r"\b(CFB|NCAAF|NFL|NBA|NCAAM|NCAAB|CBB|NHL|MLB|EPL|UCL|LALIGA|LA LIGA|SOCCER)\b",
+                r"\b(CFB|NCAAF|NFL|NBA|NCAAM|NCAAB|CBB|NHL|MLB|EPL|UCL|UEL|LALIGA|LA LIGA|SERIEA|BUNDESLIGA|LIGUE1|SOCCER)\b",
                 hdr,
                 flags=re.I,
             )
@@ -1496,7 +1508,7 @@ def _parse_curated_play_line(raw_title, sub_bullets, row_date):
 
     if not sport:
         m_sp_any = re.search(
-            r"\((CFB|NCAAF|NFL|NBA|NCAAM|NCAAB|CBB|NHL|MLB|EPL|UCL|LALIGA|LA LIGA)\)",
+            r"\((CFB|NCAAF|NFL|NBA|NCAAM|NCAAB|CBB|NHL|MLB|EPL|UCL|UEL|LALIGA|LA LIGA|SERIEA|BUNDESLIGA|LIGUE1)\)",
             clean,
             flags=re.I,
         )
@@ -2103,7 +2115,7 @@ def run_settlement(notify_telegram=True):
         if normalized_sport_rows:
             print(f"Normalized {normalized_sport_rows} spreadsheet row(s) to canonical sport labels.", flush=True)
         try:
-            canonical_sports = ["CFB", "NFL", "NBA", "NCAAM", "MLB", "NHL", "Soccer", "EPL", "UCL", "LALIGA", "ATP", "WTA", "Multi-Sport", "Other"]
+            canonical_sports = ["CFB", "NFL", "NBA", "NCAAM", "MLB", "NHL", "Soccer", "EPL", "UCL", "UEL", "LALIGA", "SERIEA", "BUNDESLIGA", "LIGUE1", "ATP", "WTA", "Multi-Sport", "Other"]
             sheet.spreadsheet.batch_update({
                 "requests": [{
                     "setDataValidation": {

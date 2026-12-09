@@ -403,7 +403,7 @@ def extract_season_net_differential(sum_data, home_comp, away_comp, label, a_abb
 
     if a_diff is not None and h_diff is not None:
         summary_str = f"Season NetDiff: {a_abbr} {a_diff:+.1f} vs {h_abbr} {h_diff:+.1f}"
-        thresh = 0.65 if lbl in ("NHL", "EPL", "UCL", "LALIGA") else 5.5
+        thresh = 0.65 if lbl in ("NHL", "EPL", "UCL", "UEL", "LALIGA", "SERIEA", "BUNDESLIGA", "LIGUE1") else 5.5
         if (h_diff - a_diff) >= thresh:
             edge_side = h_abbr
             edge_pts = 6
@@ -416,7 +416,7 @@ def extract_season_net_differential(sum_data, home_comp, away_comp, label, a_abb
         # Regression guard: winning record paired with negative net point differential
         aw, al = _parse_wl(a_rec)
         hw, hl = _parse_wl(h_rec)
-        reg_thresh = -0.35 if lbl in ("NHL", "EPL", "UCL", "LALIGA") else -1.5
+        reg_thresh = -0.35 if lbl in ("NHL", "EPL", "UCL", "UEL", "LALIGA", "SERIEA", "BUNDESLIGA", "LIGUE1") else -1.5
         if (aw + al) >= 5 and aw > al and a_diff <= reg_thresh:
             regression_sides.add(a_abbr)
             tags.append(f"[⚠️ REGRESSION RISK: {a_abbr} {a_rec} despite {a_diff:+.1f}/g NetDiff]")

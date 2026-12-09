@@ -15,7 +15,11 @@ ESPN_SPORT_ROUTES = {
     "NCAAM": ("basketball", "mens-college-basketball", "50"),
     "EPL": ("soccer", "eng.1", None),
     "UCL": ("soccer", "uefa.champions", None),
+    "UEL": ("soccer", "uefa.europa", None),
     "LALIGA": ("soccer", "esp.1", None),
+    "SERIEA": ("soccer", "ita.1", None),
+    "BUNDESLIGA": ("soccer", "ger.1", None),
+    "LIGUE1": ("soccer", "fra.1", None),
 }
 
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
