@@ -68,6 +68,7 @@ jobs:
       RECONCILE_DELTA: ${{ inputs.reconcile_delta || '' }}
       RECONCILE_TARGET_CASH: ${{ inputs.reconcile_target_cash || '' }}
       ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
+      ODDSPAPI_API_KEY: ${{ secrets.ODDSPAPI_API_KEY }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       GOOGLE_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       INTEL_DOC_ID: ${{ secrets.INTEL_DOC_ID || '1vTMvUyr_DABrrzVBU7ah1A8RYn9-sfO1Uu-0Syk2jnU' }}
@@ -148,6 +149,7 @@ jobs:
             git config user.name "github-actions[bot]"
             git config user.email "github-actions[bot]@users.noreply.github.com"
             git add docs/index.html docs/data.json
+            [ -f oddspapi_cache.json ] && git add oddspapi_cache.json
             git diff --staged --quiet || (git commit -m "Auto-update live betting dashboard" && (git pull --rebase origin main || true) && git push)
           else
             echo "No Telegram or settlement changes detected; skipping dashboard rebuild."

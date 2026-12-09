@@ -4029,10 +4029,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       let updTxt = "Last synced: " + data.updated_at;
       const oas = data.odds_api_status;
       if (oas && typeof oas === "object") {
+        const isOddsPapi = String(oas.provider || "").toLowerCase() === "oddspapi";
         if (oas.last_error) {
           const codeM = String(oas.last_error).match(/HTTP\s*(\d{3})/i);
           const codeLbl = codeM ? `HTTP ${codeM[1]}` : "Err";
-          updTxt += ` • Odds API ${codeLbl} (ESPN fallback)`;
+          const provLbl = isOddsPapi ? "OddsPapi" : "Odds API";
+          updTxt += ` • ${provLbl} ${codeLbl} (ESPN fallback)`;
+        } else if (isOddsPapi && oas.remaining_credits != null) {
+          const lim = oas.oddspapi_monthly_limit || 250;
+          const cacheLbl = oas.oddspapi_cached ? " cached" : "";
+          updTxt += ` • HRB Live (OddsPapi${cacheLbl}) ${oas.games_matched || 0}/${oas.games_total || 0}g (${oas.remaining_credits}/${lim} req)`;
         } else if (oas.remaining_credits != null) {
           updTxt += ` • HRB Live ${oas.games_matched || 0}/${oas.games_total || 0}g (${oas.remaining_credits} cr)`;
         } else if (oas.key_configured === false) {
