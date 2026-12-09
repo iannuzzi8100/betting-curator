@@ -44,6 +44,14 @@ def _normalize_sport(sport):
         return "NCAAM"
     if u in ("LALIGA", "LA LIGA", "LA_LIGA", "SPANISH LA LIGA", "ESP.1"):
         return "LALIGA"
+    if u in ("SERIEA", "SERIE A", "SERIE_A", "ITALIAN SERIE A", "ITA.1"):
+        return "SERIEA"
+    if u in ("BUNDESLIGA", "GERMAN BUNDESLIGA", "GER.1"):
+        return "BUNDESLIGA"
+    if u in ("LIGUE1", "LIGUE 1", "LIGUE_1", "FRENCH LIGUE 1", "FRA.1"):
+        return "LIGUE1"
+    if u in ("UEL", "EUROPA LEAGUE", "UEFA EUROPA LEAGUE", "UEFA.EUROPA"):
+        return "UEL"
     if u in ("UCL", "CHAMPIONS LEAGUE", "UEFA CHAMPIONS LEAGUE"):
         return "UCL"
     return s
@@ -707,8 +715,20 @@ def fetch_dashboard_data():
 
     shadow_stats = _read_shadow_stats(sh)
 
+    odds_api_status = None
+    try:
+        if os.path.exists(".odds_api_status.json"):
+            with open(".odds_api_status.json", "r", encoding="utf-8") as sf:
+                odds_api_status = json.load(sf)
+        elif os.path.exists("docs/data.json"):
+            with open("docs/data.json", "r", encoding="utf-8") as df_prev:
+                odds_api_status = (json.load(df_prev) or {}).get("odds_api_status")
+    except Exception:
+        odds_api_status = None
+
     return {
         "updated_at": now_est.strftime("%Y-%m-%d %I:%M %p EST"),
+        "odds_api_status": odds_api_status,
         "today": today_str,
         "yesterday": yesterday_str,
         "week_start": week_start_str,
@@ -900,7 +920,7 @@ def _adjust_curated_plays_for_bankroll(
     def _dur_min(sp, sel_txt=""):
         u = _normalize_sport(sp).upper()
         mins = 165
-        if u in ("EPL", "UCL", "LALIGA", "SOCCER", "PREMIER LEAGUE"):
+        if u in ("EPL", "UCL", "UEL", "LALIGA", "SERIEA", "BUNDESLIGA", "LIGUE1", "SOCCER", "PREMIER LEAGUE"):
             mins = 120
         elif u == "NCAAM":
             mins = 130
@@ -986,7 +1006,7 @@ def _adjust_curated_plays_for_bankroll(
         is_ml = bool(re.search(r"\b(ml|moneyline|to\s+win)\b", sel_txt, flags=re.I)) and not bool(
             re.search(r"\b(over|under)\s+\d", sel_txt, flags=re.I)
         )
-        is_high_var = sp_u in ("NHL", "EPL", "UCL", "LALIGA")
+        is_high_var = sp_u in ("NHL", "EPL", "UCL", "UEL", "LALIGA", "SERIEA", "BUNDESLIGA", "LIGUE1")
         k_mult = 0.30 if is_high_var else (0.50 if is_ml else 0.35)
         eff_single_pct = min(base_single_pct, 0.06 if is_dd else 0.08) if is_high_var else base_single_pct
         max_single_amt = settled_bankroll * eff_single_pct
@@ -2129,7 +2149,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
               <option value="NCAAM">NCAAM</option>
               <option value="EPL">EPL</option>
               <option value="UCL">UCL</option>
+              <option value="UEL">UEL</option>
               <option value="LALIGA">LALIGA</option>
+              <option value="SERIEA">SERIEA</option>
+              <option value="BUNDESLIGA">BUNDESLIGA</option>
+              <option value="LIGUE1">LIGUE1</option>
               <option value="MLB">MLB</option>
               <option value="ATP">ATP</option>
               <option value="WTA">WTA</option>
@@ -2971,7 +2995,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         } else if (origParts.kind === "total" && curParts.kind === "total" && origParts.dir === curParts.dir) {
           worseUnits = origParts.dir === "Over" ? (curParts.num - origParts.num) : (origParts.num - curParts.num);
           const spU = normalizeSport(ref.sport || "").toUpperCase();
-          const isLowTot = spU === "NHL" || spU === "EPL" || spU === "UCL" || spU === "LALIGA" || origParts.num <= 10;
+          const isLowTot = spU === "NHL" || spU === "EPL" || spU === "UCL" || spU === "UEL" || spU === "LALIGA" || spU === "SERIEA" || spU === "BUNDESLIGA" || spU === "LIGUE1" || origParts.num <= 10;
           linePts = worseUnits * (isLowTot ? 10.0 : 6.0);
         } else if (origParts.kind === "prop" && curParts.kind === "prop" && origParts.dir === curParts.dir) {
           worseUnits = origParts.dir === "Over" ? (curParts.num - origParts.num) : (origParts.num - curParts.num);
@@ -3018,7 +3042,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const fullKelly = b > 0 ? Math.max(0, (pWin * b - (1 - pWin)) / b) : 0;
       const spU = normalizeSport(sportText || "").toUpperCase();
       const isMl = /\b(ml|moneyline|to\s+win)\b/i.test(String(selText || "")) && !/\b(over|under)\s+\d/i.test(String(selText || ""));
-      const isHighVar = (spU === "NHL" || spU === "EPL" || spU === "UCL" || spU === "LALIGA");
+      const isHighVar = (spU === "NHL" || spU === "EPL" || spU === "UCL" || spU === "UEL" || spU === "LALIGA" || spU === "SERIEA" || spU === "BUNDESLIGA" || spU === "LIGUE1");
       const kMult = isHighVar ? 0.30 : (isMl ? 0.50 : 0.35);
       const singlePct = isHighVar ? Math.min(baseSinglePct, isDrawdown ? 0.06 : 0.08) : baseSinglePct;
       const kellyF = fullKelly * kMult;
@@ -3139,6 +3163,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
       if (u === "LALIGA" || u === "LA LIGA" || u === "LA_LIGA" || u === "SPANISH LA LIGA" || u === "ESP.1") {
         return "LALIGA";
+      }
+      if (u === "SERIEA" || u === "SERIE A" || u === "SERIE_A" || u === "ITALIAN SERIE A" || u === "ITA.1") {
+        return "SERIEA";
+      }
+      if (u === "BUNDESLIGA" || u === "GERMAN BUNDESLIGA" || u === "GER.1") {
+        return "BUNDESLIGA";
+      }
+      if (u === "LIGUE1" || u === "LIGUE 1" || u === "LIGUE_1" || u === "FRENCH LIGUE 1" || u === "FRA.1") {
+        return "LIGUE1";
+      }
+      if (u === "UEL" || u === "EUROPA LEAGUE" || u === "UEFA EUROPA LEAGUE" || u === "UEFA.EUROPA") {
+        return "UEL";
       }
       if (u === "UCL" || u === "CHAMPIONS LEAGUE" || u === "UEFA CHAMPIONS LEAGUE") {
         return "UCL";
@@ -3394,7 +3430,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const spU = normalizeSport(p.sport || fb.sport || "").toUpperCase();
         const selTxt = String(p.selection || fb.selection || title);
         const isMl = /\b(ml|moneyline|to\s+win)\b/i.test(selTxt) && !/\b(over|under)\s+\d/i.test(selTxt);
-        const isHighVar = (spU === "NHL" || spU === "EPL" || spU === "UCL" || spU === "LALIGA");
+        const isHighVar = (spU === "NHL" || spU === "EPL" || spU === "UCL" || spU === "UEL" || spU === "LALIGA" || spU === "SERIEA" || spU === "BUNDESLIGA" || spU === "LIGUE1");
         const kMult = isHighVar ? 0.30 : (isMl ? 0.50 : 0.35);
         const mktTag = isHighVar ? `${spU} 0.30x` : (isMl ? "ML 0.50x" : "Spread/Prop 0.35x");
         const singlePct = isHighVar ? Math.min(baseSinglePct, isDrawdown ? 0.06 : 0.08) : baseSinglePct;
@@ -3990,7 +4026,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       adjustCuratedPlaysClientSide(data);
       currentData = data;
       updateSyncPill(Boolean(data.live_mode));
-      document.getElementById("updated-at").textContent = "Last synced: " + data.updated_at;
+      let updTxt = "Last synced: " + data.updated_at;
+      const oas = data.odds_api_status;
+      if (oas && typeof oas === "object") {
+        if (oas.last_error) {
+          const codeM = String(oas.last_error).match(/HTTP\s*(\d{3})/i);
+          const codeLbl = codeM ? `HTTP ${codeM[1]}` : "Err";
+          updTxt += ` • Odds API ${codeLbl} (ESPN fallback)`;
+        } else if (oas.remaining_credits != null) {
+          updTxt += ` • HRB Live ${oas.games_matched || 0}/${oas.games_total || 0}g (${oas.remaining_credits} cr)`;
+        } else if (oas.key_configured === false) {
+          updTxt += " • Odds API off (ESPN)";
+        }
+      }
+      document.getElementById("updated-at").textContent = updTxt;
 
       // 1. Available Cash & Bankroll (Top — Available Cash primary, Live Bankroll + 1U + Exposure Gauge in sub-row)
       const brVal = Number(data.bankroll || 0);
@@ -4851,7 +4900,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     function getSportDurationMinutes(sport, selections) {
       const sp = normalizeSport(sport).toUpperCase();
       let mins = 165;
-      if (sp === "EPL" || sp === "UCL" || sp === "LALIGA" || sp === "SOCCER" || sp === "PREMIER LEAGUE") mins = 120;
+      if (sp === "EPL" || sp === "UCL" || sp === "UEL" || sp === "LALIGA" || sp === "SERIEA" || sp === "BUNDESLIGA" || sp === "LIGUE1" || sp === "SOCCER" || sp === "PREMIER LEAGUE") mins = 120;
       else if (sp === "NCAAM") mins = 130;
       else if (sp === "NBA") mins = 150;
       else if (sp === "NHL") mins = 160;
@@ -4906,7 +4955,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const detail = String(match.status?.type?.shortDetail || match.status?.type?.detail || "").toLowerCase();
 
         // Soccer counts UP to 90'+
-        if (sp === "EPL" || sp === "UCL" || sp === "LALIGA" || sp === "SOCCER" || sp === "PREMIER LEAGUE") {
+        if (sp === "EPL" || sp === "UCL" || sp === "UEL" || sp === "LALIGA" || sp === "SERIEA" || sp === "BUNDESLIGA" || sp === "LIGUE1" || sp === "SOCCER" || sp === "PREMIER LEAGUE") {
           if (detail.includes("ht") || detail.includes("half")) {
             return { rank: 1, estFinishMs: nowMs + (is1H ? 0 : 60) * 60000 };
           }
@@ -5093,7 +5142,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
           // Live pace projection
           let elapsedFrac = 0;
-          if (sp === "EPL" || sp === "UCL" || sp === "LALIGA" || sp === "SOCCER" || sp === "PREMIER LEAGUE") {
+          if (sp === "EPL" || sp === "UCL" || sp === "UEL" || sp === "LALIGA" || sp === "SERIEA" || sp === "BUNDESLIGA" || sp === "LIGUE1" || sp === "SOCCER" || sp === "PREMIER LEAGUE") {
             const minM = detailLow.match(/(\d{1,3})/);
             const elapsedMin = minM ? parseInt(minM[1], 10) : Math.floor(clockSec / 60);
             elapsedFrac = Math.min(1, elapsedMin / (is1H ? 45 : 90));
@@ -5154,7 +5203,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (margin > 0) return { status: "win", note: `Ahead (+${margin})`, coverMargin: margin };
         if (margin < 0) return { status: "loss", note: `Behind (${margin})`, coverMargin: margin };
         if (state === "post") {
-          const isSoccer = (sp === "EPL" || sp === "UCL" || sp === "LALIGA" || sp === "SOCCER" || sp === "PREMIER LEAGUE");
+          const isSoccer = (sp === "EPL" || sp === "UCL" || sp === "UEL" || sp === "LALIGA" || sp === "SERIEA" || sp === "BUNDESLIGA" || sp === "LIGUE1" || sp === "SOCCER" || sp === "PREMIER LEAGUE");
           return isSoccer
             ? { status: "loss", note: "Tied (Final)", coverMargin: 0 }
             : { status: "push", note: "Tied (Push)", coverMargin: 0 };
@@ -5210,7 +5259,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const isUnder = Boolean(trend.isTotal && !trend.isOver);
       const marginTxt = `+${Math.round(coverMargin * 10) / 10}`;
 
-      if (sp === "EPL" || sp === "UCL" || sp === "LALIGA" || sp === "SOCCER" || sp === "PREMIER LEAGUE") {
+      if (sp === "EPL" || sp === "UCL" || sp === "UEL" || sp === "LALIGA" || sp === "SERIEA" || sp === "BUNDESLIGA" || sp === "LIGUE1" || sp === "SOCCER" || sp === "PREMIER LEAGUE") {
         const minM = detailLow.match(/(\d{1,3})/);
         const elapsedMin = minM ? parseInt(minM[1], 10) : Math.floor(clockSec / 60);
         const targetMin = is1H ? 45 : 90;
@@ -5428,8 +5477,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       "SOCCER": "https://site.api.espn.com/apis/site/v2/sports/soccer/eng.1/scoreboard",
       "PREMIER LEAGUE": "https://site.api.espn.com/apis/site/v2/sports/soccer/eng.1/scoreboard",
       "UCL": "https://site.api.espn.com/apis/site/v2/sports/soccer/uefa.champions/scoreboard",
+      "UEL": "https://site.api.espn.com/apis/site/v2/sports/soccer/uefa.europa/scoreboard",
       "LALIGA": "https://site.api.espn.com/apis/site/v2/sports/soccer/esp.1/scoreboard",
       "LA LIGA": "https://site.api.espn.com/apis/site/v2/sports/soccer/esp.1/scoreboard",
+      "SERIEA": "https://site.api.espn.com/apis/site/v2/sports/soccer/ita.1/scoreboard",
+      "BUNDESLIGA": "https://site.api.espn.com/apis/site/v2/sports/soccer/ger.1/scoreboard",
+      "LIGUE1": "https://site.api.espn.com/apis/site/v2/sports/soccer/fra.1/scoreboard",
     };
 
     const ESPN_SUMMARY_BASE_BY_SPORT = {
@@ -6076,7 +6129,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       // 2. Clean Sport
       let sport = String(play.sport || fb.sport || "").trim().toUpperCase();
-      const spParen = rawTitle.match(/\((CBB|NCAAB|NCAAM|NBA|NHL|NFL|CFB|NCAAF|EPL|UCL|LALIGA|LA\s*LIGA|MLB|UFC|SOCCER|ATP|WTA)\)/i);
+      const spParen = rawTitle.match(/\((CBB|NCAAB|NCAAM|NBA|NHL|NFL|CFB|NCAAF|EPL|UCL|UEL|LALIGA|LA\s*LIGA|SERIEA|BUNDESLIGA|LIGUE1|MLB|UFC|SOCCER|ATP|WTA)\)/i);
       if (spParen) sport = spParen[1].toUpperCase();
       sport = normalizeSport(sport.replace(/\s*\([^)]*\)/g, "").trim());
 
