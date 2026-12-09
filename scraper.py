@@ -9,11 +9,13 @@ from googleapiclient.discovery import build
 from youtube_transcript_api import YouTubeTranscriptApi
 import yt_dlp
 import quant_signals
+import oddspapi_client
 
 load_dotenv()
 
 # Configuration from Environment / GitHub Secrets
 ODDS_API_KEY = os.environ.get("ODDS_API_KEY", "")
+ODDSPAPI_API_KEY = os.environ.get("ODDSPAPI_API_KEY", "").strip()
 INTEL_DOC_ID = os.environ.get("INTEL_DOC_ID") or "1vTMvUyr_DABrrzVBU7ah1A8RYn9-sfO1Uu-0Syk2jnU"
 GCP_SA_JSON = os.environ.get("GCP_SERVICE_ACCOUNT_JSON") or os.environ.get("GCP_SA_KEY") or ""
 
@@ -335,8 +337,13 @@ def _format_est_slot_and_time(iso_utc_str):
 
 
 def _norm_player_key(name):
-    """Canonical lowercase alphanumeric player name key (strips Jr/Sr/II/III/IV and punctuation)."""
-    s = str(name or "").lower()
+    """Canonical lowercase alphanumeric player name key (handles 'Last, First' and strips Jr/Sr/II/III/IV)."""
+    s = str(name or "").strip()
+    if "," in s:
+        parts = [p.strip() for p in s.split(",", 1)]
+        if parts[0] and parts[1]:
+            s = f"{parts[1]} {parts[0]}"
+    s = s.lower()
     s = re.sub(r"\b(jr|sr|ii|iii|iv|v)\b\.?", "", s)
     return " ".join(re.findall(r"[a-z0-9]+", s))
 
@@ -634,6 +641,29 @@ def fetch_hardrock_odds_and_props():
     hrb_game_map, hrb_prop_map, bulk_cache, prop_event_cache, rem_quota, fetch_errors = _fetch_hrb_bulk_and_prop_overlay(
         now_utc, cutoff_utc, est_today_str
     )
+    provider = "the-odds-api"
+    oddspapi_meta = None
+    primary_error = ""
+
+    # 1b. Automatic $0 OddsPapi v4 fallback when The Odds API is disabled, at 0 credits, or returns 0 games
+    if not hrb_game_map and not bulk_cache and ODDSPAPI_API_KEY:
+        primary_error = fetch_errors[0].lstrip("- ").strip() if fetch_errors else ""
+        op_games, op_props, op_bulk, op_prop_evs, op_meta, op_errors = oddspapi_client.fetch_oddspapi_bulk_and_prop_overlay(
+            api_key=ODDSPAPI_API_KEY,
+            now_utc=now_utc,
+            cutoff_utc=cutoff_utc,
+            est_today_str=est_today_str,
+            extract_hrb_entry_fn=_extract_hrb_game_entry,
+            format_slot_fn=_format_est_slot_and_time,
+        )
+        provider = "oddspapi"
+        oddspapi_meta = op_meta
+        hrb_game_map = op_games
+        hrb_prop_map = op_props
+        bulk_cache = op_bulk
+        prop_event_cache = op_prop_evs
+        rem_quota = op_meta.get("remaining_requests") if isinstance(op_meta, dict) else None
+        fetch_errors = op_errors
 
     # 2. Run ESPN Quantitative & Marquee/Primetime Detector with Live Hard Rock Bet Odds Overlay
     overlay_stats = {"games_matched": 0, "props_matched": 0}
@@ -644,14 +674,24 @@ def fetch_hardrock_odds_and_props():
         overlay_stats=overlay_stats,
     )
 
-    # 3. Emit visible Odds API quota & live Hard Rock Bet overlay coverage banner
-    quota_str = str(rem_quota) if rem_quota is not None else ("disabled" if not ODDS_API_KEY else "unknown")
+    # 3. Emit visible Odds provider quota & live Hard Rock Bet overlay coverage banner
     hrb_total_games = sum(len(v) for v in hrb_game_map.values())
-    quota_banner = (
-        f"- [ODDS API QUOTA: {quota_str} remaining | HRB Live Overlay: "
-        f"{overlay_stats['games_matched']}/{hrb_total_games} games matched, "
-        f"{overlay_stats['props_matched']}/{len(hrb_prop_map)} props matched]"
-    )
+    if provider == "oddspapi" and isinstance(oddspapi_meta, dict):
+        op_rem = oddspapi_meta.get("remaining_requests")
+        op_lim = oddspapi_meta.get("monthly_limit", oddspapi_client.ODDSPAPI_MONTHLY_LIMIT)
+        cache_tag = f" cached {oddspapi_meta.get('cache_age_min', 0)}m" if oddspapi_meta.get("cached") else ""
+        quota_banner = (
+            f"- [ODDSPAPI QUOTA: {op_rem}/{op_lim} req remaining{cache_tag} | HRB Live Overlay: "
+            f"{overlay_stats['games_matched']}/{hrb_total_games} games matched, "
+            f"{overlay_stats['props_matched']}/{len(hrb_prop_map)} props matched]"
+        )
+    else:
+        quota_str = str(rem_quota) if rem_quota is not None else ("disabled" if not ODDS_API_KEY else "unknown")
+        quota_banner = (
+            f"- [ODDS API QUOTA: {quota_str} remaining | HRB Live Overlay: "
+            f"{overlay_stats['games_matched']}/{hrb_total_games} games matched, "
+            f"{overlay_stats['props_matched']}/{len(hrb_prop_map)} props matched]"
+        )
     print(quota_banner)
     game_lines.append(quota_banner)
     game_lines.extend(fetch_errors)
@@ -659,13 +699,20 @@ def fetch_hardrock_odds_and_props():
         est_now_str = now_utc.astimezone(datetime.timezone(datetime.timedelta(hours=-5))).strftime("%Y-%m-%d %I:%M %p EST")
         status_payload = {
             "updated_at": est_now_str,
-            "key_configured": bool(ODDS_API_KEY),
+            "provider": provider,
+            "key_configured": bool(ODDS_API_KEY or ODDSPAPI_API_KEY),
+            "odds_api_configured": bool(ODDS_API_KEY),
+            "oddspapi_configured": bool(ODDSPAPI_API_KEY),
             "remaining_credits": rem_quota,
+            "oddspapi_requests_used": int(oddspapi_meta.get("requests_used", 0)) if isinstance(oddspapi_meta, dict) else None,
+            "oddspapi_monthly_limit": int(oddspapi_meta.get("monthly_limit", oddspapi_client.ODDSPAPI_MONTHLY_LIMIT)) if isinstance(oddspapi_meta, dict) else None,
+            "oddspapi_cached": bool(oddspapi_meta.get("cached")) if isinstance(oddspapi_meta, dict) else False,
             "games_matched": int(overlay_stats.get("games_matched", 0)),
             "games_total": int(hrb_total_games),
             "props_matched": int(overlay_stats.get("props_matched", 0)),
             "props_total": int(len(hrb_prop_map)),
             "last_error": fetch_errors[0].lstrip("- ").strip() if fetch_errors else "",
+            "primary_error": primary_error,
             "banner": quota_banner.lstrip("- ").strip(),
         }
         with open(".odds_api_status.json", "w", encoding="utf-8") as sf:
