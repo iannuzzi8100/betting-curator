@@ -102,6 +102,59 @@ def _canonical_sport(raw_sport):
         return "CFB"
     return sp
 
+
+TEAM_SHORTHAND_ALIASES = {
+    "umass": "massachusetts",
+    "uconn": "connecticut",
+    "ole miss": "mississippi",
+    "pitt": "pittsburgh",
+    "bama": "alabama",
+    "mizzou": "missouri",
+    "cuse": "syracuse",
+    "nova": "villanova",
+    "zags": "gonzaga",
+    "unc": "north carolina",
+    "usc": "southern california",
+    "lsu": "louisiana state",
+    "smu": "southern methodist",
+    "tcu": "texas christian",
+    "ucf": "central florida",
+    "byu": "brigham young",
+    "unlv": "nevada las vegas",
+    "vcu": "virginia commonwealth",
+    "fau": "florida atlantic",
+    "fiu": "florida international",
+    "jmu": "james madison",
+    "odu": "old dominion",
+    "wku": "western kentucky",
+    "ecu": "east carolina",
+    "sdsu": "san diego state",
+    "sjsu": "san jose state",
+    "uab": "alabama birmingham",
+    "utep": "texas el paso",
+    "utsa": "texas san antonio",
+    "penn": "pennsylvania",
+    "cal": "california",
+    "va tech": "virginia tech",
+    "ga tech": "georgia tech",
+    "nc state": "north carolina state",
+    "ok state": "oklahoma state",
+    "mich state": "michigan state",
+    "miss state": "mississippi state",
+}
+
+
+def _expand_team_shorthand(norm_text):
+    """Losslessly appends canonical team names for common shorthand aliases (e.g. 'umass' -> 'massachusetts')."""
+    s = str(norm_text or "")
+    if not s:
+        return s
+    extras = []
+    for short_k, full_v in TEAM_SHORTHAND_ALIASES.items():
+        if re.search(rf"\b{re.escape(short_k)}\b", s) and full_v not in s:
+            extras.append(full_v)
+    return (s + " " + " ".join(extras)).strip() if extras else s
+
 ALLOWED_EDGE_TAGS = [
     "WIN: Correlated Home Favorite + Alt Total Cushion",
     "WIN: Fatigue / Back-to-Back Fade",
@@ -223,7 +276,7 @@ def fetch_final_scores(target_dates, pending_bets=None):
         f"{b.get('sport', '')} {b.get('selections', '')} {b.get('notes', '')}"
         for b in (pending_bets or [])
     ).lower()
-    pending_text_norm = _normalize_ascii_text(pending_text)
+    pending_text_norm = _expand_team_shorthand(_normalize_ascii_text(pending_text))
 
     needed_leagues = set()
     prop_leagues = set()
@@ -247,6 +300,11 @@ def fetch_final_scores(target_dates, pending_bets=None):
                 total_leagues.update(ESPN_LEAGUES.keys())
         else:
             needed_leagues.add(sp_c)
+            # Manual Quick Bet Form defaults to CFB; include sibling college league so mis-tagged CFB/NCAAM tickets still fetch & settle
+            if sp_c == "CFB":
+                needed_leagues.add("NCAAM")
+            elif sp_c == "NCAAM":
+                needed_leagues.add("CFB")
             if is_prop:
                 prop_leagues.add(sp_c)
             if is_total:
@@ -447,8 +505,8 @@ def _grade_straight_bet_deterministic(bet, final_games):
         sel_clean = sel_clean.split("—")[-1].strip()
     elif "–" in sel_clean and "@" in sel_clean.split("–")[0]:
         sel_clean = sel_clean.split("–")[-1].strip()
-    full_sel_l = _normalize_ascii_text(sel)
-    sel_l = _normalize_ascii_text(sel_clean)
+    full_sel_l = _expand_team_shorthand(_normalize_ascii_text(sel))
+    sel_l = _expand_team_shorthand(_normalize_ascii_text(sel_clean))
     sp = _canonical_sport(bet.get("sport", ""))
 
     _DIR_PREFIXES = ("western", "eastern", "central", "northern", "southern", "north", "south", "east", "west", "middle", "new", "coastal")
@@ -494,65 +552,78 @@ def _grade_straight_bet_deterministic(bet, final_games):
         return hr * 60 + mn
 
     sel_time_min = _parse_sel_time_minutes(sel)
-    matched_game = None
-    picked_side = None
-    best_total_score = 0
-    date_scoped_games = []
-    for g in final_games:
-        if not g.get("completed"):
-            continue
-        g_league = _canonical_sport(g.get("league", ""))
-        if sp and sp != "MULTI-SPORT" and g_league and g_league != sp:
-            continue
-        g_est_date = str(g.get("game_date_est") or g.get("date") or "").replace("-", "").strip()
-        if len(bet_date_clean) == 8 and len(g_est_date) == 8:
-            # Never match a game played BEFORE the bet's date (prevents back-to-back MTE tournament collisions)
-            if g_est_date < bet_date_clean:
+
+    def _match_in_league(target_sp):
+        m_game = None
+        p_side = None
+        best_sc = 0
+        scoped = []
+        for g in final_games:
+            if not g.get("completed"):
                 continue
-            if bet_next_date and g_est_date > bet_next_date:
+            g_league = _canonical_sport(g.get("league", ""))
+            if target_sp and target_sp != "MULTI-SPORT" and g_league and g_league != target_sp:
                 continue
-        date_scoped_games.append((g, g_est_date))
+            g_est_date = str(g.get("game_date_est") or g.get("date") or "").replace("-", "").strip()
+            if len(bet_date_clean) == 8 and len(g_est_date) == 8:
+                # Never match a game played BEFORE the bet's date (prevents back-to-back MTE tournament collisions)
+                if g_est_date < bet_date_clean:
+                    continue
+                if bet_next_date and g_est_date > bet_next_date:
+                    continue
+            scoped.append((g, g_est_date))
 
-        # Exact EST calendar date bonus (+500) so today's game always beats a next-day game
-        date_bonus = 500 if (len(bet_date_clean) == 8 and g_est_date == bet_date_clean) else 0
-        time_bonus = 0
-        if sel_time_min is not None and g.get("start_minutes_est") is not None:
-            if abs(int(g["start_minutes_est"]) - sel_time_min) <= 15:
-                time_bonus = 200
+            # Exact EST calendar date bonus (+500) so today's game always beats a next-day game
+            date_bonus = 500 if (len(bet_date_clean) == 8 and g_est_date == bet_date_clean) else 0
+            time_bonus = 0
+            if sel_time_min is not None and g.get("start_minutes_est") is not None:
+                if abs(int(g["start_minutes_est"]) - sel_time_min) <= 15:
+                    time_bonus = 200
 
-        h_name = str(g.get("home_team", ""))
-        a_name = str(g.get("away_team", ""))
-        h_short = str(g.get("home_short", ""))
-        a_short = str(g.get("away_short", ""))
+            h_name = str(g.get("home_team", ""))
+            a_name = str(g.get("away_team", ""))
+            h_short = str(g.get("home_short", ""))
+            a_short = str(g.get("away_short", ""))
 
-        h_sc_pick = _alias_score(sel_l, h_name, h_short)
-        a_sc_pick = _alias_score(sel_l, a_name, a_short)
-        if h_sc_pick == 0 and a_sc_pick == 0:
-            # For Game Totals ("Team A @ Team B — Under 44.5"), match both teams in full_sel_l
-            h_sc_full = _alias_score(full_sel_l, h_name, h_short)
-            a_sc_full = _alias_score(full_sel_l, a_name, a_short)
-            if h_sc_full > 0 and a_sc_full > 0 and re.search(r"\b(over|under)\s+\d+(?:\.\d+)?\b", sel_clean, flags=re.I):
-                tot_sc = h_sc_full + a_sc_full + date_bonus + time_bonus
-                if tot_sc > best_total_score:
-                    best_total_score = tot_sc
-                    matched_game = g
-                    picked_side = None
-            continue
+            h_sc_pick = _alias_score(sel_l, h_name, h_short)
+            a_sc_pick = _alias_score(sel_l, a_name, a_short)
+            if h_sc_pick == 0 and a_sc_pick == 0:
+                # For Game Totals ("Team A @ Team B — Under 44.5"), match both teams in full_sel_l
+                h_sc_full = _alias_score(full_sel_l, h_name, h_short)
+                a_sc_full = _alias_score(full_sel_l, a_name, a_short)
+                if h_sc_full > 0 and a_sc_full > 0 and re.search(r"\b(over|under)\s+\d+(?:\.\d+)?\b", sel_clean, flags=re.I):
+                    tot_sc = h_sc_full + a_sc_full + date_bonus + time_bonus
+                    if tot_sc > best_sc:
+                        best_sc = tot_sc
+                        m_game = g
+                        p_side = None
+                continue
 
-        # Bonus (and requirement when full "Away @ Home" matchup is given) that the opponent team also matches
-        opp_bonus = _alias_score(full_sel_l, a_name, a_short) if h_sc_pick >= a_sc_pick else _alias_score(full_sel_l, h_name, h_short)
-        if has_explicit_matchup and opp_bonus == 0:
-            continue
-        total_score = max(h_sc_pick, a_sc_pick) + opp_bonus + date_bonus + time_bonus
-        if total_score > best_total_score:
-            best_total_score = total_score
-            matched_game = g
-            if h_sc_pick > a_sc_pick:
-                picked_side = "home"
-            elif a_sc_pick > h_sc_pick:
-                picked_side = "away"
-            else:
-                picked_side = None
+            # Bonus (and requirement when full "Away @ Home" matchup is given) that the opponent team also matches
+            opp_bonus = _alias_score(full_sel_l, a_name, a_short) if h_sc_pick >= a_sc_pick else _alias_score(full_sel_l, h_name, h_short)
+            if has_explicit_matchup and opp_bonus == 0:
+                continue
+            total_score = max(h_sc_pick, a_sc_pick) + opp_bonus + date_bonus + time_bonus
+            if total_score > best_sc:
+                best_sc = total_score
+                m_game = g
+                if h_sc_pick > a_sc_pick:
+                    p_side = "home"
+                elif a_sc_pick > h_sc_pick:
+                    p_side = "away"
+                else:
+                    p_side = None
+        return m_game, p_side, scoped
+
+    matched_game, picked_side, date_scoped_games = _match_in_league(sp)
+    corrected_sport = ""
+    if not matched_game and sp in ("CFB", "NCAAM"):
+        sibling_sp = "NCAAM" if sp == "CFB" else "CFB"
+        m_sib, p_sib, _ = _match_in_league(sibling_sp)
+        if m_sib is not None:
+            matched_game = m_sib
+            picked_side = p_sib
+            corrected_sport = sibling_sp
 
     # Exact kickoff-time fallback for bare Game Totals logged without team names (e.g. "Under 38.5 (8:20 PM EST)")
     if (
@@ -594,7 +665,7 @@ def _grade_straight_bet_deterministic(bet, final_games):
         else:
             res = "Lost"
         tag = "WIN: Disciplined Straight / Floor Play" if res == "Won" else ("FAIL: Totals Blowout / Late Garbage Time" if res == "Lost" else "")
-        return {
+        out = {
             "row_index": bet.get("row_index"),
             "bet_id": bet.get("bet_id", ""),
             "result": res,
@@ -603,6 +674,9 @@ def _grade_straight_bet_deterministic(bet, final_games):
             "matched_game": matched_game,
             "picked_side": side,
         }
+        if corrected_sport:
+            out["corrected_sport"] = corrected_sport
+        return out
 
     if not picked_side:
         return None
@@ -621,7 +695,7 @@ def _grade_straight_bet_deterministic(bet, final_games):
         else:
             res = "Lost"
         tag = "WIN: Disciplined Straight / Floor Play" if res == "Won" else ("FAIL: Hook / Half-Point Variance" if res == "Lost" else "")
-        return {
+        out = {
             "row_index": bet.get("row_index"),
             "bet_id": bet.get("bet_id", ""),
             "result": res,
@@ -630,6 +704,9 @@ def _grade_straight_bet_deterministic(bet, final_games):
             "matched_game": matched_game,
             "picked_side": picked_side,
         }
+        if corrected_sport:
+            out["corrected_sport"] = corrected_sport
+        return out
 
     # 3. Point Spread (e.g. -5.5, +3.5, -6, PK)
     m_sp = re.search(r"(?:^|\s)([+-]\d+(?:\.\d+)?)(?:\s|$)", sel_clean)
@@ -643,7 +720,7 @@ def _grade_straight_bet_deterministic(bet, final_games):
         else:
             res = "Lost"
         tag = "WIN: Disciplined Straight / Floor Play" if res == "Won" else ("FAIL: Hook / Half-Point Variance" if res == "Lost" else "")
-        return {
+        out = {
             "row_index": bet.get("row_index"),
             "bet_id": bet.get("bet_id", ""),
             "result": res,
@@ -652,6 +729,9 @@ def _grade_straight_bet_deterministic(bet, final_games):
             "matched_game": matched_game,
             "picked_side": picked_side,
         }
+        if corrected_sport:
+            out["corrected_sport"] = corrected_sport
+        return out
 
     return None
 
@@ -2208,6 +2288,8 @@ def run_settlement(notify_telegram=True):
 
             if new_result in ["Won", "Lost", "Push"]:
                 sheet.update_cell(row_num, col_result + 1, new_result)
+                if col_sport is not None and s.get("corrected_sport"):
+                    sheet.update_cell(row_num, col_sport + 1, s["corrected_sport"])
 
                 if col_notes is not None and note:
                     existing_note = all_values[row_num - 1][col_notes] if len(all_values[row_num - 1]) > col_notes else ""
