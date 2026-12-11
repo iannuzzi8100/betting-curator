@@ -1,7 +1,8 @@
 {
-  "updated_at": "2026-12-07 09:34 PM EST",
-  "primary_model": "gemini-3.6-flash",
+  "updated_at": "2026-12-11 01:09 AM EST",
+  "primary_model": "gemini-3.7-flash",
   "verified_flash_models": [
+    "gemini-3.7-flash",
     "gemini-3.6-flash",
     "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
@@ -20,7 +21,7 @@
   ],
   "probe_results": {
     "gemini-3.8-flash": "503 UNAVAILABLE: 503 UNAVAILABLE. {'error': {'code': 503, 'message': 'This model is currently experiencing high demand. Spikes in demand ",
-    "gemini-3.7-flash": "503 UNAVAILABLE: 503 UNAVAILABLE. {'error': {'code': 503, 'message': 'This model is currently experiencing high demand. Spikes in demand ",
+    "gemini-3.7-flash": "OK",
     "gemini-3.6-flash": "OK",
     "gemini-3.5-flash": "OK",
     "gemini-3.5-flash-lite": "OK",
