@@ -3544,7 +3544,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         const rawSport = (prefillPlay.sport && prefillPlay.sport !== "CFB") ? prefillPlay.sport : (fb.sport || prefillPlay.sport);
         const sport = normalizeSport(rawSport);
         const rawSel = prefillPlay.selection || "";
-        const sel = (rawSel && !/^[•·].*[—–]/.test(rawSel)) ? rawSel : (fb.selection || rawSel);
+        let sel = (rawSel && !/^[•·].*[—–]/.test(rawSel)) ? rawSel : (fb.selection || rawSel);
+        // Ensure Game Totals include "Away @ Home — " so line stepping & ESPN settlement are always unambiguous
+        if (/^(?:over|under)\s+\d+(?:\.\d+)?\b/i.test(sel) && prefillPlay.title) {
+          const mMatch = String(prefillPlay.title).match(/[•·]\s*([^•·—–()]+@\s*[^•·—–()]+?)\s*(?:\([^)]+\))?\s*[—–]/);
+          if (mMatch && mMatch[1]) {
+            sel = `${mMatch[1].trim()} — ${sel}`;
+          }
+        }
         const odds = prefillPlay.odds != null ? prefillPlay.odds : fb.odds;
         const stake = (prefillPlay.stake && prefillPlay.stake > 0) ? prefillPlay.stake : (fb.stake || (currentData && currentData.available_cash ? Math.min(currentData.available_cash, 10) : 5));
         document.getElementById("log-modal-title").textContent = "Confirm Curated Bet";
