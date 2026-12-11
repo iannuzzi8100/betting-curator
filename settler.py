@@ -675,8 +675,16 @@ def _grade_straight_bet_deterministic(bet, final_games):
             if m_bare_ou:
                 bet_tot = float(m_bare_ou.group(1))
                 scored_tot = []
+                pc_cache = {}
+                pc_lookups = 0
                 for cand_g in uniq_hits.values():
                     raw_ct = (cand_g.get("closing_odds") or {}).get("total")
+                    if raw_ct is None and pc_lookups < 15 and cand_g.get("espn_path") and cand_g.get("event_id"):
+                        pc_lookups += 1
+                        extra_cl = _fetch_espn_closing_odds(cand_g.get("espn_path"), cand_g.get("event_id"), cache=pc_cache)
+                        if extra_cl:
+                            cand_g.setdefault("closing_odds", {}).update(extra_cl)
+                            raw_ct = cand_g["closing_odds"].get("total")
                     if raw_ct is None:
                         continue
                     try:
@@ -1760,6 +1768,98 @@ def _extract_curated_plays_from_feed(feed_vals, lookback_days=4, today_str=None)
     return list(plays_by_key.values())
 
 
+def _enrich_bare_totals_from_curated_history(workbook, pending_bets):
+    """
+    For any pending bare Game Total logged without team names (e.g. 'Over 207.5 (7:00 PM EST)'),
+    cross-reference Curator Feed + Shadow Grading Log on (date, sport, Over/Under, total line)
+    to attach the exact 'Away @ Home — ' matchup prefix before ESPN score matching.
+    """
+    bare_bets = []
+    for b in pending_bets or []:
+        sel = str(b.get("selections", "") or "").strip()
+        sel_clean = re.sub(r"\([^)]*\)", "", sel).strip()
+        if "@" in sel or re.search(r"\bvs\.?\b", sel, flags=re.I):
+            continue
+        m_ou = re.match(r"^(over|under)\s+(\d+(?:\.\d+)?)\b", sel_clean, flags=re.I)
+        if m_ou:
+            bare_bets.append((b, m_ou.group(1).lower(), float(m_ou.group(2)), _parse_sel_time_minutes(sel)))
+    if not bare_bets:
+        return 0
+
+    candidates = []  # (date_str, sport_canon, full_selection)
+    try:
+        feed_ws = workbook.worksheet("Curator Feed")
+        feed_vals = feed_ws.get_all_values()
+        for p in _extract_curated_plays_from_feed(feed_vals, lookback_days=14):
+            fs = str(p.get("full_selection", "") or "")
+            if "@" in fs or re.search(r"\bvs\.?\b", fs, flags=re.I):
+                candidates.append((str(p.get("date", "")).strip(), _canonical_sport(p.get("sport", "")), fs))
+    except Exception:
+        pass
+    try:
+        sh_ws = workbook.worksheet(SHADOW_TAB_NAME)
+        sh_vals = sh_ws.get_all_values()
+        if sh_vals:
+            hdr = [c.strip().lower() for c in sh_vals[0]]
+            i_dt = hdr.index("date") if "date" in hdr else 0
+            i_sp = hdr.index("sport") if "sport" in hdr else 1
+            i_sel = hdr.index("selection") if "selection" in hdr else 3
+            for r in sh_vals[1:]:
+                if len(r) <= max(i_dt, i_sp, i_sel):
+                    continue
+                fs = str(r[i_sel]).strip()
+                if "@" in fs or re.search(r"\bvs\.?\b", fs, flags=re.I):
+                    candidates.append((str(r[i_dt]).strip(), _canonical_sport(r[i_sp]), fs))
+    except Exception:
+        pass
+
+    if not candidates:
+        return 0
+
+    enriched = 0
+    for b, side, bet_line, bet_time in bare_bets:
+        b_date = str(b.get("date", "") or "").strip()
+        b_sp = _canonical_sport(b.get("sport", ""))
+        hits = []
+        seen_matchups = set()
+        for c_date, c_sp, fs in candidates:
+            if b_date and c_date and c_date != b_date:
+                continue
+            if b_sp and c_sp and c_sp != b_sp:
+                continue
+            parts = re.split(r"\s*[—–]\s*", fs, maxsplit=1)
+            if len(parts) < 2:
+                continue
+            matchup, pick_tail = parts[0].strip(), parts[1].strip()
+            if "@" not in matchup and not re.search(r"\bvs\.?\b", matchup, flags=re.I):
+                continue
+            m_c = re.search(r"\b(over|under)\s+(\d+(?:\.\d+)?)\b", pick_tail, flags=re.I)
+            if not m_c or m_c.group(1).lower() != side:
+                continue
+            c_line = float(m_c.group(2))
+            diff = abs(c_line - bet_line)
+            if diff > 3.5:
+                continue
+            c_time = _parse_sel_time_minutes(fs)
+            if bet_time is not None and c_time is not None and abs(c_time - bet_time) > 15:
+                continue
+            mk_key = _normalize_ascii_text(matchup)
+            if mk_key in seen_matchups:
+                continue
+            seen_matchups.add(mk_key)
+            hits.append((diff, 0 if (bet_time is not None and c_time is not None) else 1, matchup))
+
+        hits.sort(key=lambda x: (x[0], x[1]))
+        if hits and (len(hits) == 1 or (hits[1][0] - hits[0][0]) >= 1.5):
+            matchup = hits[0][2]
+            new_sel = f"{matchup} — {b['selections'].strip()}"
+            b["selections"] = new_sel
+            b["enriched_selection"] = new_sel
+            enriched += 1
+            print(f"Enriched bare Game Total {b.get('bet_id')} -> {new_sel}", flush=True)
+    return enriched
+
+
 def _get_or_create_shadow_sheet(workbook):
     try:
         ws = workbook.worksheet(SHADOW_TAB_NAME)
@@ -2330,6 +2430,8 @@ def run_settlement(notify_telegram=True):
         dates_needed.add(now_utc.strftime("%Y%m%d"))
         dates_needed.add((now_utc - timedelta(days=1)).strftime("%Y%m%d"))
 
+        _enrich_bare_totals_from_curated_history(workbook, pending_bets)
+
         print(f"Found {len(pending_bets)} pending/regrade bet(s). Fetching ESPN scores for {sorted(dates_needed)}...", flush=True)
         final_games = fetch_final_scores(sorted(dates_needed), pending_bets=pending_bets)
         print(f"Retrieved {len(final_games)} scoreboard records from ESPN.", flush=True)
@@ -2349,6 +2451,9 @@ def run_settlement(notify_telegram=True):
                 sheet.update_cell(row_num, col_result + 1, new_result)
                 if col_sport is not None and s.get("corrected_sport"):
                     sheet.update_cell(row_num, col_sport + 1, s["corrected_sport"])
+                b_meta_sel = pending_by_row.get(row_num) or {}
+                if col_selections is not None and b_meta_sel.get("enriched_selection"):
+                    sheet.update_cell(row_num, col_selections + 1, b_meta_sel["enriched_selection"])
 
                 if col_notes is not None and note:
                     existing_note = all_values[row_num - 1][col_notes] if len(all_values[row_num - 1]) > col_notes else ""
