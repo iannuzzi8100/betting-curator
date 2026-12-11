@@ -199,18 +199,32 @@ def fetch_boxscore_players(path, event_id, league_name):
         res = requests.get(url, timeout=10)
         if res.status_code != 200:
             return players_out
-        box = res.json().get("boxscore", {})
+        summary_json = res.json() or {}
+        box = summary_json.get("boxscore", {})
         for team_block in box.get("players", []):
             for stat_group in team_block.get("statistics", []):
                 group_name = str(stat_group.get("name", "") or "").strip().lower()
                 labels = [lbl.upper() for lbl in stat_group.get("labels", [])]
                 for ath_entry in stat_group.get("athletes", []):
                     ath_name = ath_entry.get("athlete", {}).get("displayName", "")
+                    if not ath_name:
+                        continue
                     stats_vals = ath_entry.get("stats", [])
-                    if not ath_name or not stats_vals or len(stats_vals) != len(labels):
+                    is_dnp = bool(ath_entry.get("didNotPlay")) or not stats_vals
+                    if is_dnp:
+                        if ath_name not in players_out:
+                            reason = str(ath_entry.get("reason") or "Did Not Play").strip()
+                            players_out[ath_name] = {"DNP": True, "DNP_REASON": reason}
+                        continue
+                    if len(stats_vals) != len(labels):
                         continue
                     stat_map = dict(zip(labels, stats_vals))
                     if league_name == "NHL" and ("G" in stat_map or "S" in stat_map):
+                        toi_raw = str(stat_map.get("TOI", "") or "").strip()
+                        if toi_raw in ("0:00", "00:00", "0", "--"):
+                            if ath_name not in players_out:
+                                players_out[ath_name] = {"DNP": True, "DNP_REASON": "0:00 TOI"}
+                            continue
                         try:
                             g = int(stat_map.get("G", 0) or 0)
                             a = int(stat_map.get("A", 0) or 0)
@@ -219,6 +233,11 @@ def fetch_boxscore_players(path, event_id, league_name):
                         except Exception:
                             pass
                     elif league_name in ("NBA", "NCAAM") and "PTS" in stat_map:
+                        min_raw = str(stat_map.get("MIN", "") or "").strip()
+                        if min_raw in ("0", "00", "0:00", "00:00", "--"):
+                            if ath_name not in players_out:
+                                players_out[ath_name] = {"DNP": True, "DNP_REASON": "0 MIN"}
+                            continue
                         try:
                             pts = int(stat_map.get("PTS", 0) or 0)
                             reb = int(stat_map.get("REB", 0) or 0)
@@ -246,6 +265,8 @@ def fetch_boxscore_players(path, event_id, league_name):
                             pass
                     elif league_name in ("NFL", "CFB"):
                         p_dict = players_out.setdefault(ath_name, {})
+                        p_dict.pop("DNP", None)
+                        p_dict.pop("DNP_REASON", None)
                         try:
                             if group_name == "passing" and "YDS" in stat_map:
                                 p_dict["PASS_YDS"] = int(float(stat_map.get("YDS", 0) or 0))
@@ -265,6 +286,13 @@ def fetch_boxscore_players(path, event_id, league_name):
                                 p_dict["REC_TD"] = int(float(stat_map.get("TD", 0) or 0))
                         except Exception:
                             pass
+        # Also mark players listed as Out on the game's ESPN injury report if they recorded no boxscore stats
+        for inj_team in summary_json.get("injuries", []) or []:
+            for inj in inj_team.get("injuries", []) or []:
+                st_txt = str(inj.get("status", "") or "").strip().lower()
+                ath_nm = str((inj.get("athlete") or {}).get("displayName", "") or "").strip()
+                if ath_nm and ath_nm not in players_out and st_txt in ("out", "inactive", "injured reserve", "suspended"):
+                    players_out[ath_nm] = {"DNP": True, "DNP_REASON": f"Inactive ({inj.get('status', 'Out')})"}
     except Exception:
         pass
     return {k: v for k, v in players_out.items() if v}
@@ -642,6 +670,25 @@ def _grade_straight_bet_deterministic(bet, final_games):
         if len(uniq_hits) == 1:
             matched_game = next(iter(uniq_hits.values()))
             picked_side = None
+        elif len(uniq_hits) > 1:
+            m_bare_ou = re.match(r"^(?:over|under)\s+(\d+(?:\.\d+)?)\b", sel_clean, flags=re.I)
+            if m_bare_ou:
+                bet_tot = float(m_bare_ou.group(1))
+                scored_tot = []
+                for cand_g in uniq_hits.values():
+                    raw_ct = (cand_g.get("closing_odds") or {}).get("total")
+                    if raw_ct is None:
+                        continue
+                    try:
+                        c_tot = float(re.sub(r"[^0-9.]", "", str(raw_ct)))
+                        scored_tot.append((abs(c_tot - bet_tot), cand_g))
+                    except Exception:
+                        continue
+                scored_tot.sort(key=lambda x: x[0])
+                if scored_tot and scored_tot[0][0] <= 3.5:
+                    if len(scored_tot) == 1 or (scored_tot[1][0] - scored_tot[0][0]) >= 2.0:
+                        matched_game = scored_tot[0][1]
+                        picked_side = None
 
     if not matched_game:
         return None
@@ -914,7 +961,8 @@ def _grade_player_prop_deterministic(bet, final_games):
         team_bonus = 15 if any(t and len(t) >= 3 and t in full_sel_norm for t in (h_norm, a_norm, hs_norm, as_norm)) else 0
 
         for ath_name, stats in pbox.items():
-            if stat_key not in stats:
+            is_dnp = bool(stats.get("DNP"))
+            if not is_dnp and stat_key not in stats:
                 continue
             ath_norm = _normalize_ascii_text(ath_name)
             ath_tokens = [t for t in ath_norm.split() if len(t) >= 2]
@@ -928,7 +976,8 @@ def _grade_player_prop_deterministic(bet, final_games):
             elif len(cand_tokens) == 1 and len(cand_tokens[0]) >= 4 and ath_tokens and cand_tokens[0] == ath_tokens[-1] and team_bonus > 0:
                 sc = 60
 
-            total_sc = sc + team_bonus + date_bonus + time_bonus
+            # Prefer actual stat line over DNP if duplicate entries somehow exist
+            total_sc = sc + team_bonus + date_bonus + time_bonus + (0 if is_dnp else 5)
             if sc > 0 and total_sc > best_score:
                 best_score = total_sc
                 best_match = (g, ath_name, stats)
@@ -937,6 +986,20 @@ def _grade_player_prop_deterministic(bet, final_games):
         return None
 
     g, ath_name, stats = best_match
+    h_team = g["home_team"]
+    a_team = g["away_team"]
+    h_sc = int(g["home_score"])
+    a_sc = int(g["away_score"])
+    if stats.get("DNP"):
+        dnp_reason = str(stats.get("DNP_REASON") or "Did Not Play").strip()
+        return {
+            "row_index": bet.get("row_index"),
+            "bet_id": bet.get("bet_id", ""),
+            "result": "Push",
+            "edge_tag": "",
+            "verification_note": f"{a_team} {a_sc} - {h_team} {h_sc} ({ath_name}: {dnp_reason} — Void/Push, wager refunded).",
+        }
+
     actual = float(stats[stat_key])
     if abs(actual - line) < 1e-9:
         res = "Push"
@@ -945,10 +1008,6 @@ def _grade_player_prop_deterministic(bet, final_games):
     else:
         res = "Lost"
 
-    h_team = g["home_team"]
-    a_team = g["away_team"]
-    h_sc = int(g["home_score"])
-    a_sc = int(g["away_score"])
     actual_disp = int(actual) if actual.is_integer() else actual
     tag = "WIN: Disciplined Straight / Floor Play" if res == "Won" else ("FAIL: Hook / Half-Point Variance" if res == "Lost" else "")
     return {
