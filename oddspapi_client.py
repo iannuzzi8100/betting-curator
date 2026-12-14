@@ -605,6 +605,12 @@ def _extract_book_markets_from_oddspapi(book_obj, home_team, away_team, market_c
         if ladder_game[mk]:
             ladder_game[mk].sort(key=lambda x: x[0])
             bulk_markets.append({"key": mk, "outcomes": ladder_game[mk][0][2]})
+            # Preserve full live alternate line ladder (rungs) for playoff/bowl/championship adjusted-line finder
+            if len(ladder_game[mk]) > 1:
+                bulk_markets.append({
+                    "key": f"alt_{mk}",
+                    "rungs": [rung[2] for rung in ladder_game[mk][:25]],
+                })
 
     prop_markets = []
     for mk in ("spreads_h1", "totals_h1"):

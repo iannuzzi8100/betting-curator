@@ -263,6 +263,224 @@ def get_docs_service():
     return build("docs", "v1", credentials=creds)
 
 
+def _select_tentpole_adjusted_line(entry):
+    """
+    For Tentpole Postseason Events (CFP Playoffs, Big Bowls, NFL Playoffs, NBA/NHL Playoffs & Cup,
+    March Madness, Conference/Cup Championships), finds the highest-confidence directionally aligned
+    adjusted/alternate line when standard main lines are too tightly priced to clear our regular floor.
+
+    1. First scans live Hard Rock Bet `alt_rungs` (from OddsPapi at 0 extra credits) priced between -225 and +115,
+       aligning with our top quant directional lean (Spread/ML side or Over/Under total) and scoring by
+       Pinnacle no-vig fair win probability, EV%, and football key-number crossing (3, 7, 10).
+    2. Falls back to mathematically stepping our highest-confidence quant candidate by a safe buffer
+       (+3.5 to +6.5 on CFB/NFL spreads or ±4.5 on totals; +4.0 to +5.5 on basketball; ±0.5/1.0 on NHL/Soccer)
+       tagged [ALT LINE] when live alt rungs aren't in the feed.
+    """
+    label = str(entry.get("label", "") or "").upper()
+    a_name = str(entry.get("a_name", "") or "").strip()
+    h_name = str(entry.get("h_name", "") or "").strip()
+    cands = entry.get("candidates") or []
+    alt_rungs = entry.get("alt_rungs") or []
+    is_fb = label in ("CFB", "NFL")
+    is_bball = label in ("NBA", "NCAAM")
+    is_low_scoring = label == "NHL" or label in SOCCER_LABELS
+
+    # Determine directional leans from our top quant candidates (even sub-threshold ones!)
+    lean_team = None
+    lean_team_score = 0
+    lean_team_reasons = ""
+    lean_tot_side = None
+    lean_tot_score = 0
+    lean_tot_reasons = ""
+
+    for c in cands:
+        sc = int(c.get("score", 0) or 0)
+        pk = str(c.get("pick", "") or "")
+        mkt = str(c.get("market", "") or "").lower()
+        rs = str(c.get("reasons", "") or "")
+        if "prop" in mkt:
+            continue
+        if "total" in mkt or re.match(r"^(?:over|under)\s+\d", pk, flags=re.I):
+            m_td = re.match(r"^(Over|Under)\b", pk, flags=re.I)
+            if m_td and sc > lean_tot_score:
+                lean_tot_side = m_td.group(1).title()
+                lean_tot_score = sc
+                lean_tot_reasons = rs
+        else:
+            if sc > lean_team_score:
+                low_pk = pk.lower()
+                if h_name and h_name.lower() in low_pk:
+                    lean_team = h_name
+                elif a_name and a_name.lower() in low_pk:
+                    lean_team = a_name
+                if lean_team:
+                    lean_team_score = sc
+                    lean_team_reasons = rs
+
+    # 1. Scan LIVE Hard Rock Bet alternate spreads & totals (-225 to +115)
+    best_live = None
+    best_live_rank = (-999.0, -999.0)
+    main_sp_h = entry.get("main_spread")  # home spread float or None
+    main_tot = entry.get("main_total")    # total float or None
+
+    for rung in alt_rungs:
+        r_kind = rung.get("kind")  # "spreads" or "totals"
+        r_side = str(rung.get("side", "") or "").strip()
+        r_pt = rung.get("point")
+        r_price = rung.get("hr_price")
+        if r_pt is None or r_price is None:
+            continue
+        # Adjusted-line sweet spot: strong win probability (-225 to -130) or aligned slight alt (+115 max)
+        if r_price < -225 or r_price > 115:
+            continue
+
+        # Check alignment with our quant directional lean (prefer alt lines that BUY safety in our lean's direction)
+        aligned = False
+        safety_pts = 0.0
+        lean_sc = 64
+        lean_rs = ""
+
+        if r_kind == "spreads":
+            if lean_team and r_side.lower() == lean_team.lower():
+                aligned = True
+                lean_sc = max(64, lean_team_score)
+                lean_rs = lean_team_reasons
+            elif not lean_team and r_price <= -145:
+                aligned = True
+            if main_sp_h is not None:
+                base_pt = main_sp_h if (h_name and r_side.lower() == h_name.lower()) else -main_sp_h
+                safety_pts = float(r_pt) - float(base_pt)
+            # Only buy safety (positive points cushion) or small favorite discount
+            if safety_pts < 1.5 and r_price < -150:
+                continue
+            if safety_pts < 0.5 and not (lean_team and lean_team_score >= 70):
+                continue
+        elif r_kind == "totals":
+            if lean_tot_side and r_side.lower() == lean_tot_side.lower():
+                aligned = True
+                lean_sc = max(64, lean_tot_score)
+                lean_rs = lean_tot_reasons
+            elif not lean_tot_side and r_price <= -145:
+                aligned = True
+            if main_tot is not None:
+                safety_pts = (float(main_tot) - float(r_pt)) if r_side.lower() == "over" else (float(r_pt) - float(main_tot))
+            if safety_pts < 1.5 and not is_low_scoring and r_price < -150:
+                continue
+            if safety_pts < 0.5 and not (lean_tot_side and lean_tot_score >= 70):
+                continue
+        else:
+            continue
+
+        if not aligned:
+            continue
+
+        # Implied & Pinnacle fair win probability
+        hr_imp = (abs(r_price) / (abs(r_price) + 100.0)) if r_price < 0 else (100.0 / (r_price + 100.0))
+        pin_fp = rung.get("pin_fair_prob")  # 0..1 or None
+        ev_pct = rung.get("ev_pct")         # float % or None
+        est_prob = float(pin_fp) if pin_fp is not None else min(0.74, hr_imp * 0.97)
+        if est_prob < 0.58:
+            continue
+
+        # Score the adjusted line (target 78-89% confidence for genuine 62-72% fair-prob alt cushions)
+        key_bonus = 0.0
+        if is_fb and r_kind == "spreads" and main_sp_h is not None:
+            base_pt = main_sp_h if (h_name and r_side.lower() == h_name.lower()) else -main_sp_h
+            for kn in (-7.0, -3.0, 0.0, 3.0, 7.0, 10.0):
+                if base_pt < kn < float(r_pt):
+                    key_bonus += 2.5
+
+        ev_bonus = max(-4.0, min(6.0, float(ev_pct))) if ev_pct is not None else 0.0
+        # Prefer -155 to -205 cushion sweet spot (high win probability without extreme -225 tax)
+        odds_pref = 3.0 if (-205 <= r_price <= -145) else (1.5 if (-225 <= r_price < -205) else 0.5)
+        rank_val = (est_prob * 100.0) + ev_bonus * 1.5 + key_bonus + odds_pref + (lean_sc - 65) * 0.45
+
+        if rank_val > best_live_rank[0]:
+            best_live_rank = (rank_val, est_prob)
+            conf_sc = max(78, min(90, int(round(68 + (est_prob - 0.55) * 95 + min(4.0, key_bonus) + max(0.0, ev_bonus * 0.6)))))
+            if r_kind == "spreads":
+                pt_fmt = f"{float(r_pt):+g}"
+                pick_str = f"{r_side} {pt_fmt} ({r_price:+d})"
+                mkt_lbl = "Alt Spread [ALT LINE]"
+            else:
+                pick_str = f"{r_side} {float(r_pt):g} ({r_price:+d})"
+                mkt_lbl = "Alt Total [ALT LINE]"
+            r_parts = [f"HRB Live Alt Line ({safety_pts:+.1f}pt cushion)" if safety_pts > 0 else "HRB Live Alt Line"]
+            if pin_fp is not None:
+                r_parts.append(f"Pinnacle Fair {pin_fp*100:.1f}%")
+            if ev_pct is not None and ev_pct >= -1.5:
+                r_parts.append(f"EV {ev_pct:+.1f}%")
+            if key_bonus > 0:
+                r_parts.append("Crosses Football Key Number(s)")
+            if lean_rs:
+                r_parts.append(f"Aligned Quant Lean: {lean_rs[:110]}")
+            best_live = {
+                "score": conf_sc,
+                "pick": pick_str,
+                "market": mkt_lbl,
+                "reasons": ", ".join(r_parts),
+                "is_alt_line": True,
+            }
+
+    if best_live is not None:
+        return best_live
+
+    # 2. Deterministic Stepped Alternate-Line Fallback (when OddsPapi alt rungs weren't available for this event)
+    # Choose the stronger directional lean (Side vs Total) and step it by a disciplined cushion (~ -175 to -195 fair range)
+    use_total = (lean_tot_side is not None) and (lean_tot_score >= lean_team_score) and (main_tot is not None)
+    if not use_total and lean_team and main_sp_h is not None:
+        base_pt = main_sp_h if (h_name and lean_team.lower() == h_name.lower()) else -main_sp_h
+        step_pts = 4.0 if is_fb else (4.5 if is_bball else 1.0)
+        # Snap to .5 hook so alt spread never pushes
+        alt_pt = round((base_pt + step_pts) * 2.0) / 2.0
+        if alt_pt == int(alt_pt):
+            alt_pt += 0.5
+        est_odds = -180 if is_fb else (-185 if is_bball else -175)
+        pick_str = f"{lean_team} {alt_pt:+g} ({est_odds:+d})"
+        r_str = f"Tentpole Adjusted Spread (+{alt_pt - base_pt:.1f}pt cushion vs {base_pt:+g}; verify exact HRB alt price)"
+        if lean_team_reasons:
+            r_str += f", {lean_team_reasons[:110]}"
+        return {
+            "score": max(78, min(85, lean_team_score + 8)),
+            "pick": pick_str,
+            "market": "Alt Spread [ALT LINE]",
+            "reasons": r_str,
+            "is_alt_line": True,
+        }
+
+    if main_tot is not None:
+        t_side = lean_tot_side or "Under"
+        step_pts = 4.5 if is_fb else (5.0 if is_bball else 0.5)
+        alt_tot = (float(main_tot) - step_pts) if t_side == "Over" else (float(main_tot) + step_pts)
+        alt_tot = round(alt_tot * 2.0) / 2.0
+        if alt_tot == int(alt_tot):
+            alt_tot += 0.5 if t_side == "Under" else -0.5
+        est_odds = -175 if is_fb else -180
+        pick_str = f"{t_side} {alt_tot:g} ({est_odds:+d})"
+        r_str = f"Tentpole Adjusted Total ({step_pts:+.1f}pt cushion vs {float(main_tot):g}; verify exact HRB alt price)"
+        if lean_tot_reasons:
+            r_str += f", {lean_tot_reasons[:110]}"
+        return {
+            "score": max(78, min(85, max(70, lean_tot_score) + 8)),
+            "pick": pick_str,
+            "market": "Alt Total [ALT LINE]",
+            "reasons": r_str,
+            "is_alt_line": True,
+        }
+
+    # Final fallback: pick best available candidate if lines were ML-only
+    if cands:
+        top_c = max(cands, key=lambda c: int(c.get("score", 0) or 0))
+        return {
+            "score": max(78, int(top_c.get("score", 78) or 78)),
+            "pick": top_c["pick"],
+            "market": f"{top_c.get('market', 'Best Market')} [ALT LINE]",
+            "reasons": f"Tentpole Top Market, {top_c.get('reasons', '')}".strip(", "),
+            "is_alt_line": True,
+        }
+    return None
+
+
 def _build_marquee_best_bet_lines(marquee_meta):
     """
     For every detected marquee/primetime game, pick the single highest-confidence bet across
@@ -271,7 +489,11 @@ def _build_marquee_best_bet_lines(marquee_meta):
       * Spread / Game Total backed by proven winning pillar (HRB Stale Line / L5 Form / Sharp Steam): >= 74%
       * Moneyline / Other: >= 78%
       * Player Prop: >= 80% (Pinnacle/HRB sharp discrepancy) or >= 86% (ESPN-only L10 prop)
-    - Otherwise emits [MARQUEE SKIP] so the curator omits the game cleanly instead of forcing a weak bet.
+    - For Tentpole Postseason Events (CFP Playoffs, Big Bowls, NFL/NBA/NHL Playoffs, March Madness,
+      Championships & Cup Finals), if no main market clears the floor, automatically dials in the
+      highest-confidence directionally aligned adjusted/alternate line ([ALT LINE]) so every big event
+      always delivers a confident wager instead of skipping.
+    - Otherwise emits [MARQUEE SKIP] so the curator omits regular-season coin flips cleanly.
     """
     best_lines = []
     for entry in (marquee_meta or {}).values():
@@ -283,12 +505,8 @@ def _build_marquee_best_bet_lines(marquee_meta):
         reason = entry.get("reason", "Marquee")
         rec_str = entry.get("rec_str", "")
         odds_summary = entry.get("odds_summary", "")
-
-        if not cands:
-            best_lines.append(
-                f"- [MARQUEE SKIP] [{label}] ({time_est}) {matchup} ({reason}) -> No playable market cleared calibrated floor — SKIP"
-            )
-            continue
+        is_tentpole = bool(entry.get("is_tentpole"))
+        tentpole_badge = str(entry.get("tentpole_badge", "") or "").strip()
 
         def _cand_min_floor(c):
             mkt_s = str(c.get("market", "") or "")
@@ -302,8 +520,9 @@ def _build_marquee_best_bet_lines(marquee_meta):
             )
 
         qualified = [c for c in cands if int(c.get("score", 0)) >= _cand_min_floor(c)]
+        chosen = None
         if qualified:
-            best = max(
+            chosen = max(
                 qualified,
                 key=lambda c: (
                     int(c.get("score", 0)) - _cand_min_floor(c),
@@ -311,15 +530,25 @@ def _build_marquee_best_bet_lines(marquee_meta):
                     1 if c.get("market") in ("Full Game", "Game Total") else 0,
                 ),
             )
-            b_score = int(best.get("score", 0))
+        elif is_tentpole:
+            chosen = _select_tentpole_adjusted_line(entry)
+
+        if chosen:
+            b_score = int(chosen.get("score", 0))
             sc_val, sc_bar, sc_tier = _format_confidence_meter(b_score)
             gl_parts = [p for p in (rec_str, odds_summary) if p]
             gl_str = " | ".join(gl_parts) if gl_parts else matchup
+            badge_str = f" [{tentpole_badge}]" if tentpole_badge else ""
+            alt_str = " [ALT LINE]" if chosen.get("is_alt_line") else ""
             best_lines.append(
                 f"- [MARQUEE BEST BET] [{label}] {slot_tag} ({time_est}) {matchup} ({reason}) -> "
-                f"{best['pick']} [{best.get('market', 'Best Market')}] "
-                f"[CONFIDENCE METER: {sc_val}% | {sc_bar} | {sc_tier} -> Top Play: {best['pick']} ({best.get('reasons', 'Top Marquee Market')})] "
+                f"{chosen['pick']} [{chosen.get('market', 'Best Market')}]{badge_str}{alt_str} "
+                f"[CONFIDENCE METER: {sc_val}% | {sc_bar} | {sc_tier} -> Top Play: {chosen['pick']} ({chosen.get('reasons', 'Top Marquee Market')})] "
                 f"| Game & Line: {gl_str}"
+            )
+        elif not cands:
+            best_lines.append(
+                f"- [MARQUEE SKIP] [{label}] ({time_est}) {matchup} ({reason}) -> No playable market cleared calibrated floor — SKIP"
             )
         else:
             best = max(cands, key=lambda c: int(c.get("score", 0)))
@@ -783,6 +1012,51 @@ def fetch_hardrock_odds_and_props():
             has_pinnacle_bulk = any(b["key"] == "pinnacle" for b in sharp_books)
             for m in hr_book.get("markets", []):
                 m_key = m["key"]
+                # Capture live HRB + Pinnacle alternate line rungs for Tentpole Postseason events (0 extra API calls)
+                if m_key in ("alt_spreads", "alt_totals"):
+                    if mq_entry is not None and mq_entry.get("is_tentpole"):
+                        base_kind = m_key.replace("alt_", "", 1)
+                        pin_rungs_by_pt = {}
+                        for sb in sharp_books:
+                            sb_alt = next((sm for sm in sb.get("markets", []) if sm["key"] == m_key), None)
+                            if not sb_alt:
+                                continue
+                            for s_rung in sb_alt.get("rungs", []):
+                                if len(s_rung) != 2:
+                                    continue
+                                for idx_s, s_o in enumerate(s_rung):
+                                    opp_o = s_rung[1 - idx_s]
+                                    k_pt = (str(s_o.get("name", "")).lower(), s_o.get("point"))
+                                    if k_pt not in pin_rungs_by_pt:
+                                        pin_rungs_by_pt[k_pt] = (s_o.get("price"), opp_o.get("price"))
+                        alt_out = mq_entry.setdefault("alt_rungs", [])
+                        for h_rung in m.get("rungs", []):
+                            if len(h_rung) != 2:
+                                continue
+                            for h_o in h_rung:
+                                h_side = str(h_o.get("name", "") or "").strip()
+                                h_pt = h_o.get("point")
+                                h_pr = h_o.get("price")
+                                if h_pt is None or h_pr is None:
+                                    continue
+                                pin_pair = pin_rungs_by_pt.get((h_side.lower(), h_pt))
+                                pin_fp = None
+                                ev_v = None
+                                if pin_pair and pin_pair[0] is not None and pin_pair[1] is not None:
+                                    fp_pct, ev_pct_v, _ = compute_novig_ev(h_pr, pin_pair[0], pin_pair[1])
+                                    if fp_pct > 0:
+                                        pin_fp = fp_pct / 100.0
+                                        ev_v = ev_pct_v
+                                alt_out.append({
+                                    "kind": base_kind,
+                                    "side": h_side,
+                                    "point": h_pt,
+                                    "hr_price": h_pr,
+                                    "pin_fair_prob": pin_fp,
+                                    "ev_pct": ev_v,
+                                })
+                    continue
+
                 outcomes_str = []
 
                 for o in m.get("outcomes", []):
@@ -1213,6 +1487,87 @@ def _extract_major_tv_networks(comp):
             seen.add(matched.upper())
             found.append(matched)
     return found
+
+
+def _detect_tentpole_event(label, event, comp, dt_est=None):
+    """
+    Auto-detects tentpole postseason / championship / big tournament events where we ALWAYS want
+    to surface a confident wager (even via an adjusted/alternate line when standard lines are sharp):
+    - CFB: College Football Playoff (CFP First Round / Quarterfinals / Semifinals / National Championship),
+      Conference Championships, and Bowl Games (ESPN season.type == 3 or bowl/playoff note headline).
+    - NFL: Playoffs (Wild Card, Divisional, Conference Championship, Super Bowl; season.type == 3).
+    - NBA / NHL: Playoffs, Play-In, NBA Finals, Stanley Cup, NBA Cup Knockout/Championship.
+    - NCAAM: March Madness / NCAA Tournament, NIT Finals, Power Conference Tournaments (season.type == 3 or tournament note).
+    - Soccer: UCL/UEL Knockout Rounds (Round of 16 / Quarterfinal / Semifinal / Final) & Major Cup Finals.
+    Returns (is_tentpole: bool, badge: str, reason: str).
+    """
+    lbl = str(label or "").upper()
+    ev = event or {}
+    cp = comp or {}
+    season_type = int((ev.get("season") or {}).get("type", 0) or 0)
+
+    # Collect all descriptive headlines/notes from ESPN event + competition
+    note_texts = []
+    for n in (cp.get("notes") or []):
+        h = str(n.get("headline", "") or "").strip()
+        if h:
+            note_texts.append(h)
+    ev_name = str(ev.get("name", "") or "").strip()
+    ev_short = str(ev.get("shortName", "") or "").strip()
+    comp_type_txt = str((cp.get("type") or {}).get("text", "") or "").strip()
+    blob = " | ".join(p for p in (note_texts + [ev_name, ev_short, comp_type_txt]) if p)
+    low = blob.lower()
+    headline = note_texts[0] if note_texts else ""
+
+    if lbl == "CFB":
+        if any(k in low for k in ("college football playoff", "cfp ", "cfp-", "national championship", "first round", "quarterfinal", "semifinal")):
+            return True, "CFP PLAYOFF", headline or "College Football Playoff"
+        if "championship" in low:
+            return True, "CHAMPIONSHIP", headline or "CFB Championship"
+        if "bowl" in low or season_type == 3:
+            return True, "BOWL GAME", headline or "CFB Bowl Game"
+        return False, "", ""
+
+    if lbl == "NFL":
+        if "super bowl" in low:
+            return True, "SUPER BOWL", headline or "Super Bowl"
+        if season_type == 3 or any(k in low for k in ("wild card", "divisional", "conference championship", "afc championship", "nfc championship", "playoff")):
+            return True, "NFL PLAYOFF", headline or "NFL Playoff"
+        return False, "", ""
+
+    if lbl == "NBA":
+        if "nba finals" in low:
+            return True, "NBA FINALS", headline or "NBA Finals"
+        if "nba cup" in low or "in-season tournament" in low or "emirates nba cup" in low:
+            if any(k in low for k in ("quarterfinal", "semifinal", "championship", "final", "knockout")):
+                return True, "NBA CUP", headline or "NBA Cup Knockout"
+        if season_type == 3 or any(k in low for k in ("playoff", "play-in", "conference finals", "conference semifinals", "first round")):
+            return True, "NBA PLAYOFF", headline or "NBA Playoffs"
+        return False, "", ""
+
+    if lbl == "NHL":
+        if "stanley cup" in low:
+            return True, "STANLEY CUP", headline or "Stanley Cup"
+        if season_type == 3 or any(k in low for k in ("playoff", "conference final", "first round", "second round")):
+            return True, "NHL PLAYOFF", headline or "NHL Playoffs"
+        return False, "", ""
+
+    if lbl == "NCAAM":
+        if any(k in low for k in ("ncaa tournament", "march madness", "first four", "sweet 16", "elite 8", "elite eight", "final four", "national championship")):
+            return True, "MARCH MADNESS", headline or "NCAA Tournament"
+        if season_type == 3 or any(k in low for k in ("tournament", "championship", "semifinal", "quarterfinal")):
+            if any(k in low for k in ("acc", "sec", "big ten", "big 12", "big east", "ncaa", "championship", "final")):
+                return True, "TOURNAMENT", headline or "Conference / Postseason Tournament"
+        return False, "", ""
+
+    if lbl in ("UCL", "UEL"):
+        if any(k in low for k in ("round of 16", "quarterfinal", "quarter-final", "semifinal", "semi-final", "final", "knockout", "playoff")):
+            return True, f"{lbl} KNOCKOUT", headline or f"{lbl} Knockout Stage"
+        return False, "", ""
+
+    if any(k in low for k in ("final", "championship", "semifinal", "semi-final", "world cup", "knockout")):
+        return True, "CHAMPIONSHIP", headline or "Championship Match"
+    return False, "", ""
 
 
 def _detect_marquee_game(label, event, comp, home, away, dt_est=None):
@@ -2195,6 +2550,10 @@ def fetch_espn_quant_matchups_and_props(
             a_abbr = away.get("team", {}).get("abbreviation", a_name)
             matchup = f"{a_name} @ {h_name}"
             is_marquee, mq_reason = _detect_marquee_game(label, ev, comp, home, away, dt_est)
+            is_tentpole, tentpole_badge, tentpole_reason = _detect_tentpole_event(label, ev, comp, dt_est)
+            if is_tentpole:
+                is_marquee = True
+                mq_reason = tentpole_reason or mq_reason or tentpole_badge
 
             # Extract Overall / Home / Road records (+ Soccer 5-match form string if present)
             h_rec = next((r.get("summary", "") for r in home.get("records", []) if r.get("type") == "total"), "")
@@ -2729,10 +3088,15 @@ def fetch_espn_quant_matchups_and_props(
                     "slot_tag": slot_tag,
                     "time_est": time_est_str,
                     "reason": mq_reason,
+                    "is_tentpole": is_tentpole,
+                    "tentpole_badge": tentpole_badge,
+                    "main_spread": h_sp_close,
+                    "main_total": t_close,
                     "rec_str": rec_str,
                     "odds_summary": " | ".join(odds_summary),
                     "weather": weather_info,
                     "candidates": [],
+                    "alt_rungs": [],
                 }
                 tags_blob = " ".join(tags)
                 if conf_tag and "DO NOT CHASE LATE" not in tags_blob:
@@ -2764,7 +3128,7 @@ def fetch_espn_quant_matchups_and_props(
                                 "reasons": fg_reasons,
                             })
 
-                if tot_score >= 74 and tot_pick:
+                if tot_pick and (tot_score >= 74 or (is_tentpole and tot_score >= 60)):
                     mq_entry["candidates"].append({
                         "score": tot_score,
                         "pick": tot_pick,
