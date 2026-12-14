@@ -6,7 +6,7 @@ concurrency:
 
 on:
   schedule:
-    - cron: '7,37 12-23,0-4 * * *' # Every 30 min off-peak (:07/:37, 07:07 AM–11:37 PM EST) — Fallback Telegram sync & live settlement
+    - cron: '7,37 12-23,0-7 * * *' # Every 30 min off-peak (:07/:37, 07:07 AM–02:37 AM EST) — Live settlement (covers SNF/MNF/West Coast finishes) & fallback Telegram sync
     - cron: '45 12 * * 1,4'        # 07:45 AM EST (Mon & Thu) — Periodic Gemini Model Discovery & Health Check
     - cron: '12 8 * * *'           # 03:12 AM EST — Stage 1: Settle yesterday's pending bets
     - cron: '45 11 * * 6,0'        # 06:45 AM EST (Sat & Sun) — Early Weekend EPL + CFB/NFL Time-Slot Scrape & Curate

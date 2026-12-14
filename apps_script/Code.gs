@@ -168,15 +168,41 @@ function doPost(e) {
 // CORE DASHBOARD READ MODEL (Matches dashboard_app.py schema 1-for-1)
 // ============================================================================
 
+const SPORTS_DAY_ROLLOVER_HOURS_ = 4; // Keep late-night SNF/MNF/West Coast games on "Today" until 4:00 AM ET
+
+function getSportsDayDate_(nowDate) {
+  const base = nowDate ? new Date(nowDate.getTime()) : new Date();
+  return new Date(base.getTime() - SPORTS_DAY_ROLLOVER_HOURS_ * 60 * 60 * 1000);
+}
+
+function normalizeIsoDate_(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  let m = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b/);
+  if (m) {
+    return m[1] + "-" + String(parseInt(m[2], 10)).padStart(2, "0") + "-" + String(parseInt(m[3], 10)).padStart(2, "0");
+  }
+  m = s.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})\b/);
+  if (m) {
+    let yr = parseInt(m[3], 10);
+    if (yr < 100) yr += 2000;
+    return String(yr).padStart(4, "0") + "-" + String(parseInt(m[1], 10)).padStart(2, "0") + "-" + String(parseInt(m[2], 10)).padStart(2, "0");
+  }
+  m = s.match(/^(\d{4})(\d{2})(\d{2})$/);
+  if (m) return m[1] + "-" + m[2] + "-" + m[3];
+  return s;
+}
+
 function buildDashboardData_() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const trackerWs = ss.getSheetByName(TRACKER_SHEET_NAME) || ss.getSheets()[0];
   const feedWs = ss.getSheetByName(FEED_SHEET_NAME);
 
   const now = new Date();
-  const yesterday = new Date(now.getTime() - 24 * 60 * 60 * 1000);
-  const weekStart = new Date(now.getTime() - 6 * 24 * 60 * 60 * 1000);
-  const todayStr = Utilities.formatDate(now, TIMEZONE, "yyyy-MM-dd");
+  const sportsNow = getSportsDayDate_(now);
+  const yesterday = new Date(sportsNow.getTime() - 24 * 60 * 60 * 1000);
+  const weekStart = new Date(sportsNow.getTime() - 6 * 24 * 60 * 60 * 1000);
+  const todayStr = Utilities.formatDate(sportsNow, TIMEZONE, "yyyy-MM-dd");
   const yesterdayStr = Utilities.formatDate(yesterday, TIMEZONE, "yyyy-MM-dd");
   const weekStartStr = Utilities.formatDate(weekStart, TIMEZONE, "yyyy-MM-dd");
   const updatedAtStr = Utilities.formatDate(now, TIMEZONE, "yyyy-MM-dd hh:mm a") + " ET";
@@ -224,7 +250,7 @@ function buildDashboardData_() {
       row_index: idx + 1,
       bet_num: parseBetNum_(betId),
       bet_id: betId,
-      bDate: String(r[1] || "").trim(),
+      bDate: normalizeIsoDate_(r[1]),
       sport: normalizeSport_(r[2]),
       bType: String(r[3] || "").trim(),
       sel: String(r[5] || "").trim(),
@@ -997,10 +1023,10 @@ function handleLogBetApi_(body) {
   try {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     const trackerWs = ss.getSheetByName(TRACKER_SHEET_NAME) || ss.getSheets()[0];
-    const todayStr = Utilities.formatDate(new Date(), TIMEZONE, "yyyy-MM-dd");
+    const todayStr = Utilities.formatDate(getSportsDayDate_(), TIMEZONE, "yyyy-MM-dd");
 
     const ticket = {
-      date: String(body.date || todayStr).trim(),
+      date: normalizeIsoDate_(body.date || todayStr) || todayStr,
       sport: normalizeSport_(body.sport || "CFB"),
       bet_type: String(body.bet_type || "Straight").trim(),
       selections: String(body.selections || "").trim(),
@@ -1272,7 +1298,7 @@ function applyActionsToSheet_(trackerWs, actions, opts) {
   }
 
   // 3. Deduplicate new tickets
-  const todayStr = Utilities.formatDate(new Date(), TIMEZONE, "yyyy-MM-dd");
+  const todayStr = Utilities.formatDate(getSportsDayDate_(), TIMEZONE, "yyyy-MM-dd");
   const validNew = [];
   for (let i = 0; i < newTickets.length; i++) {
     const t = newTickets[i];
@@ -1285,8 +1311,9 @@ function applyActionsToSheet_(trackerWs, actions, opts) {
 
     if (!opts.skipSameDayDupCheck) {
       const normSel = sel.toLowerCase().replace(/\s+/g, " ");
+      const tDateNorm = normalizeIsoDate_(t.date) || todayStr;
       const isDupPending = state.pending.some(p =>
-        p.date === (t.date || todayStr) &&
+        normalizeIsoDate_(p.date) === tDateNorm &&
         p.selections.toLowerCase().replace(/\s+/g, " ") === normSel &&
         Math.abs(parseNum_(p.stake, 0) - stake) < 0.02
       );
@@ -1303,7 +1330,7 @@ function applyActionsToSheet_(trackerWs, actions, opts) {
     const odds = cleanInt_(t.odds, -110);
     const sport = normalizeSport_(t.sport || "CFB");
     const betType = String(t.bet_type || "Straight").trim();
-    const dateStr = String(t.date || todayStr).trim();
+    const dateStr = normalizeIsoDate_(t.date) || todayStr;
     const sel = String(t.selections || "").trim();
     const tId = String(t.ticket_id || "").trim();
 
@@ -1343,7 +1370,7 @@ function applyActionsToSheet_(trackerWs, actions, opts) {
       const odds = cleanInt_(t.odds, -110);
       const sport = normalizeSport_(t.sport || "CFB");
       const betType = String(t.bet_type || "Straight").trim();
-      const dateStr = String(t.date || todayStr).trim();
+      const dateStr = normalizeIsoDate_(t.date) || todayStr;
       const sel = String(t.selections || "").trim();
       const tId = String(t.ticket_id || "").trim();
       const extraNote = String(t.extra_note || "").trim();
@@ -1423,7 +1450,7 @@ function handleTelegramWebhook_(update) {
         const ss = SpreadsheetApp.getActiveSpreadsheet();
         const trackerWs = ss.getSheetByName(TRACKER_SHEET_NAME) || ss.getSheets()[0];
         const feedWs = ss.getSheetByName(FEED_SHEET_NAME);
-        const todayStr = Utilities.formatDate(new Date(), TIMEZONE, "yyyy-MM-dd");
+        const todayStr = Utilities.formatDate(getSportsDayDate_(), TIMEZONE, "yyyy-MM-dd");
         const curated = getLatestCuratedPlays_(feedWs, todayStr);
         const play = curated.plays[idx];
         if (!play) {
@@ -1531,7 +1558,7 @@ function parseWithGemini_(textMsg, imageBase64, mimeType, pendingRows, recentRow
   const apiKey = getProp_("GEMINI_API_KEY");
   if (!apiKey) return null;
 
-  const todayStr = Utilities.formatDate(new Date(), TIMEZONE, "yyyy-MM-dd");
+  const todayStr = Utilities.formatDate(getSportsDayDate_(), TIMEZONE, "yyyy-MM-dd");
   const prompt = [
     "You are a deterministic sportsbook ledger controller for a Hard Rock Bet tracker.",
     "Interpret the user's input (text, caption, and/or screenshot) and determine all spreadsheet actions needed:",

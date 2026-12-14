@@ -3,6 +3,10 @@ import sys
 import json
 import re
 import datetime
+try:
+    from zoneinfo import ZoneInfo
+except Exception:
+    ZoneInfo = None
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from dotenv import load_dotenv
 import gspread
@@ -11,6 +15,48 @@ from googleapiclient.discovery import build
 import quant_signals
 
 load_dotenv()
+
+SPORTS_DAY_ROLLOVER_HOUR_ET = 4  # Keep late-night SNF/MNF/West Coast games on "Today" until 4:00 AM ET
+
+
+def _get_et_tz():
+    if ZoneInfo is not None:
+        try:
+            return ZoneInfo("America/New_York")
+        except Exception:
+            pass
+    return datetime.timezone(datetime.timedelta(hours=-5))
+
+
+def _get_sports_day_dates(now_et=None):
+    """Return (now_et, today_str, yesterday_str, week_start_str) using a 4:00 AM ET sports-day cutoff."""
+    if now_et is None:
+        now_et = datetime.datetime.now(_get_et_tz())
+    sports_now = now_et - datetime.timedelta(hours=SPORTS_DAY_ROLLOVER_HOUR_ET)
+    today_str = sports_now.strftime("%Y-%m-%d")
+    yesterday_str = (sports_now - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+    week_start_str = (sports_now - datetime.timedelta(days=6)).strftime("%Y-%m-%d")
+    return now_et, today_str, yesterday_str, week_start_str
+
+
+def _normalize_iso_date(raw):
+    """Normalize sheet date strings (YYYY-MM-DD, M/D/YYYY, YYYY/MM/DD, YYYYMMDD) to YYYY-MM-DD."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    m = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b", s)
+    if m:
+        return f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+    m = re.match(r"^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})\b", s)
+    if m:
+        yr = int(m.group(3))
+        if yr < 100:
+            yr += 2000
+        return f"{yr:04d}-{int(m.group(1)):02d}-{int(m.group(2)):02d}"
+    m = re.match(r"^(\d{4})(\d{2})(\d{2})$", s)
+    if m:
+        return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+    return s
 
 GCP_SA_KEY = os.environ.get("GCP_SA_KEY") or os.environ.get("GCP_SERVICE_ACCOUNT_JSON") or ""
 INTEL_DOC_ID = os.environ.get("INTEL_DOC_ID") or "1vTMvUyr_DABrrzVBU7ah1A8RYn9-sfO1Uu-0Syk2jnU"
@@ -327,11 +373,7 @@ def _read_shadow_stats(sh):
 
 
 def fetch_dashboard_data():
-    est_tz = datetime.timezone(datetime.timedelta(hours=-5))
-    now_est = datetime.datetime.now(est_tz)
-    today_str = now_est.strftime("%Y-%m-%d")
-    yesterday_str = (now_est - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
-    week_start_str = (now_est - datetime.timedelta(days=6)).strftime("%Y-%m-%d")
+    now_est, today_str, yesterday_str, week_start_str = _get_sports_day_dates()
 
     sh, creds = get_workbook()
     tracker_ws = sh.worksheets()[0]
@@ -386,7 +428,7 @@ def fetch_dashboard_data():
             "row_index": idx_row,
             "bet_num": _bet_num(bet_id),
             "bet_id": bet_id,
-            "b_date": r[1].strip() if len(r) > 1 else "",
+            "b_date": _normalize_iso_date(r[1]) if len(r) > 1 else "",
             "sport": _normalize_sport(r[2]) if len(r) > 2 else "",
             "b_type": r[3].strip() if len(r) > 3 else "",
             "sel": r[5].strip() if len(r) > 5 else "",
@@ -3547,7 +3589,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         let sel = (rawSel && !/^[•·].*[—–]/.test(rawSel)) ? rawSel : (fb.selection || rawSel);
         // Ensure Game Totals include "Away @ Home — " so line stepping & ESPN settlement are always unambiguous
         if (/^(?:over|under)\s+\d+(?:\.\d+)?\b/i.test(sel) && prefillPlay.title) {
-          const mMatch = String(prefillPlay.title).match(/[•·]\s*([^•·—–()]+@\s*[^•·—–()]+?)\s*(?:\([^)]+\))?\s*[—–]/);
+          const mMatch = String(prefillPlay.title).match(/[•·]\s*([^•·—–()]+@\s*[^•·—–()]+?)\s*(?:\([^)]+\))?(?:\s*\[[^\]]+\])*\s*[—–]/);
           if (mMatch && mMatch[1]) {
             sel = `${mMatch[1].trim()} — ${sel}`;
           }
@@ -4087,12 +4129,73 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         `;
       }
 
-      // Normalize Today & Yesterday tickets with explicit date field
-      const ts = data.today_stats || { date: data.today || "", wins: 0, losses: 0, pushes: 0, win_pct: 0, net_pl: 0, tickets: [] };
-      (ts.tickets || []).forEach(t => { if (!t.date) t.date = ts.date || data.today || ""; });
+      const normalizeIsoDate = (raw) => {
+        const s = String(raw || "").trim();
+        if (!s) return "";
+        let m = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b/);
+        if (m) return `${m[1]}-${String(parseInt(m[2], 10)).padStart(2, "0")}-${String(parseInt(m[3], 10)).padStart(2, "0")}`;
+        m = s.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{2,4})\b/);
+        if (m) {
+          let yr = parseInt(m[3], 10);
+          if (yr < 100) yr += 2000;
+          return `${String(yr).padStart(4, "0")}-${String(parseInt(m[1], 10)).padStart(2, "0")}-${String(parseInt(m[2], 10)).padStart(2, "0")}`;
+        }
+        m = s.match(/^(\d{4})(\d{2})(\d{2})$/);
+        if (m) return `${m[1]}-${m[2]}-${m[3]}`;
+        return s;
+      };
 
-      const ys = data.yesterday_stats || { date: data.yesterday || "", wins: 0, losses: 0, pushes: 0, win_pct: 0, net_pl: 0, tickets: [] };
-      (ys.tickets || []).forEach(t => { if (!t.date) t.date = ys.date || data.yesterday || ""; });
+      const getSportsDayDatesEt = (nowMs) => {
+        // 4:00 AM ET sports-day cutoff so SNF/MNF & West Coast settlements stay on "Today" until 4 AM ET
+        const baseMs = (nowMs != null ? nowMs : Date.now()) - 4 * 60 * 60 * 1000;
+        const fmtEt = (ms) => {
+          try {
+            return new Intl.DateTimeFormat("en-CA", {
+              timeZone: "America/New_York",
+              year: "numeric",
+              month: "2-digit",
+              day: "2-digit",
+            }).format(new Date(ms));
+          } catch (_) {
+            return new Date(ms - 5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+          }
+        };
+        return {
+          today: fmtEt(baseMs),
+          yesterday: fmtEt(baseMs - 24 * 60 * 60 * 1000),
+          weekStart: fmtEt(baseMs - 6 * 24 * 60 * 60 * 1000),
+        };
+      };
+
+      const buildPeriodStats = (dateLabel, list) => {
+        let w = 0, l = 0, p = 0, pl = 0;
+        list.forEach(t => {
+          const rl = String(t.result || "").toLowerCase();
+          if (rl === "won") w++;
+          else if (rl === "lost") l++;
+          else if (rl === "push") p++;
+          pl += Number(t.net_pl || 0);
+        });
+        const tot = w + l;
+        return {
+          date: dateLabel,
+          wins: w,
+          losses: l,
+          pushes: p,
+          win_pct: tot > 0 ? Math.round((w / tot) * 1000) / 10 : 0,
+          net_pl: Math.round(pl * 100) / 100,
+          tickets: list,
+        };
+      };
+
+      // Normalize Today & Yesterday tickets with explicit ISO date field
+      let ts = data.today_stats || { date: normalizeIsoDate(data.today), wins: 0, losses: 0, pushes: 0, win_pct: 0, net_pl: 0, tickets: [] };
+      ts.date = normalizeIsoDate(ts.date || data.today);
+      (ts.tickets || []).forEach(t => { t.date = normalizeIsoDate(t.date) || ts.date; });
+
+      let ys = data.yesterday_stats || { date: normalizeIsoDate(data.yesterday), wins: 0, losses: 0, pushes: 0, win_pct: 0, net_pl: 0, tickets: [] };
+      ys.date = normalizeIsoDate(ys.date || data.yesterday);
+      (ys.tickets || []).forEach(t => { t.date = normalizeIsoDate(t.date) || ys.date; });
 
       // Build complete settled tickets list (uses data.settled_tickets when present, with fallback to today + yesterday + equity curve)
       let allSettled = [];
@@ -4100,7 +4203,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const pushUnique = (t, fallbackDate) => {
         if (!t || !t.bet_id || seenIds[t.bet_id]) return;
         seenIds[t.bet_id] = true;
-        allSettled.push({ ...t, date: t.date || fallbackDate || "" });
+        const normD = normalizeIsoDate(t.date) || normalizeIsoDate(fallbackDate) || t.date || fallbackDate || "";
+        allSettled.push({ ...t, date: normD });
       };
       if (Array.isArray(data.settled_tickets) && data.settled_tickets.length > 0) {
         data.settled_tickets.forEach(t => pushUnique(t, ""));
@@ -4131,28 +4235,28 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
       derivedOlder.reverse().forEach(t => pushUnique(t, "Earlier Challenge History"));
 
-      // Compute This Week stats (use data.week_stats if provided, otherwise derive from recent dated tickets)
+      // Re-bucket Today / Yesterday / This Week from normalized settled_tickets using 4:00 AM ET sports-day rollover
       let ws = data.week_stats;
-      if (!ws) {
+      if (Array.isArray(data.settled_tickets)) {
+        const sportsDays = getSportsDayDatesEt();
+        const datedSettled = allSettled.filter(t => /^\d{4}-\d{2}-\d{2}$/.test(t.date));
+        const tTix = datedSettled.filter(t => t.date === sportsDays.today);
+        const yTix = datedSettled.filter(t => t.date === sportsDays.yesterday);
+        const wTix = datedSettled.filter(t => t.date >= sportsDays.weekStart && t.date <= sportsDays.today);
+        ts = buildPeriodStats(sportsDays.today, tTix);
+        ys = buildPeriodStats(sportsDays.yesterday, yTix);
+        ws = buildPeriodStats(`${sportsDays.weekStart} to ${sportsDays.today}`, wTix);
+        ws.start_date = sportsDays.weekStart;
+        ws.end_date = sportsDays.today;
+        data.today = sportsDays.today;
+        data.yesterday = sportsDays.yesterday;
+        data.week_start = sportsDays.weekStart;
+        data.today_stats = ts;
+        data.yesterday_stats = ys;
+        data.week_stats = ws;
+      } else if (!ws) {
         const datedWeekTix = allSettled.filter(t => t.date && /^\d{4}-\d{2}-\d{2}$/.test(t.date));
-        let wW = 0, wL = 0, wP = 0, wPl = 0;
-        datedWeekTix.forEach(t => {
-          const rl = String(t.result || "").toLowerCase();
-          if (rl === "won") wW++;
-          else if (rl === "lost") wL++;
-          else if (rl === "push") wP++;
-          wPl += Number(t.net_pl || 0);
-        });
-        const wTot = wW + wL;
-        ws = {
-          date: "Last 7 Days",
-          wins: wW,
-          losses: wL,
-          pushes: wP,
-          win_pct: wTot > 0 ? Math.round((wW / wTot) * 1000) / 10 : 0,
-          net_pl: Math.round(wPl * 100) / 100,
-          tickets: datedWeekTix,
-        };
+        ws = buildPeriodStats("Last 7 Days", datedWeekTix);
       } else {
         ws.date = ws.start_date && ws.end_date ? `${ws.start_date} to ${ws.end_date}` : "Last 7 Days";
       }
