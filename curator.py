@@ -1234,11 +1234,12 @@ def _classify_watchlist_market(pick_str, is_prop=False, is_total=False):
     return "Other"
 
 
-def extract_shadow_watchlist_candidates(intel_text, today_str, est_now=None, curated_message="", max_items=30):
+def extract_shadow_watchlist_candidates(intel_text, today_str, est_now=None, curated_message="", max_items=75):
     """
-    Extracts shadow-only learning candidates (Near-Miss 62-77%, Cap-Overflow 78%+, and Chased/Filtered Controls)
+    Extracts shadow-only learning candidates (Near-Miss 60-77%, Cap-Overflow/High-Bar 78%+, and Chased/Filtered Controls)
     from today's scraped Intel Doc so settler.py can grade 3-5x more labeled outcomes + CLV without risking cash
-    or cluttering Telegram / live slates.
+    or cluttering Telegram / live slates. Uses stratified (sport, market) diversity selection so high-volume
+    NBA/NCAAM slates never starve NHL, Soccer, NFL/CFB, or under-sampled pillars.
     """
     curated_low = str(curated_message or "").lower()
     candidates = []
@@ -1273,7 +1274,7 @@ def extract_shadow_watchlist_candidates(intel_text, today_str, est_now=None, cur
 
         # Prioritize under-sampled quantitative & sharp Pinnacle +EV pillars so self-calibration converges rapidly
         rarity_bonus = 0
-        for rare_tag in ("Sharp No-Vig", "HRB Stale Line", "Season Net-Diff", "MoneyPuck", "0d-Rest B2B", "3-in-4 Fatigue", "Torvik", "Goalie", "Home/Road Split", "Road Warrior", "Early Prop Steam"):
+        for rare_tag in ("Sharp No-Vig", "HRB Stale Line", "Season Net-Diff", "MoneyPuck", "0d-Rest B2B", "3-in-4 Fatigue", "Torvik", "Goalie", "Home/Road Split", "Road Warrior", "Early Prop Steam", "L5 Total Pace", "Sharp Total Steam"):
             if rare_tag in reasons_str:
                 rarity_bonus += 6
 
@@ -1387,8 +1388,39 @@ def extract_shadow_watchlist_candidates(intel_text, today_str, est_now=None, cur
         mkt = _classify_watchlist_market(pick_str, is_prop=is_sharp_prop_q, is_total=is_total_q)
         _add_candidate(league, mkt, pick_str, m_odds.group(1), conf_pct, reasons_str, matchup, is_chased=is_chased)
 
+    # Stratified round-robin selection across (sport, market) buckets so every active league & market builds shadow sample
     candidates.sort(key=lambda x: (-x["priority"], -x["confidence_pct"], x["sport"]))
-    return candidates[:max_items]
+    if len(candidates) <= max_items:
+        return candidates
+
+    buckets = {}
+    for c in candidates:
+        bk = (c["sport"], c["market"])
+        buckets.setdefault(bk, []).append(c)
+
+    selected = []
+    bucket_keys = sorted(buckets.keys(), key=lambda k: (-buckets[k][0]["priority"], k))
+    # Pass A: take up to 3 top candidates from every (sport, market) bucket in round-robin waves
+    for wave in range(3):
+        for bk in bucket_keys:
+            if len(selected) >= max_items:
+                break
+            if wave < len(buckets[bk]):
+                selected.append(buckets[bk][wave])
+        if len(selected) >= max_items:
+            break
+
+    # Pass B: fill any remaining capacity with highest-priority leftover candidates
+    if len(selected) < max_items:
+        picked_ids = {id(c) for c in selected}
+        for c in candidates:
+            if id(c) not in picked_ids:
+                selected.append(c)
+                if len(selected) >= max_items:
+                    break
+
+    selected.sort(key=lambda x: (-x["priority"], -x["confidence_pct"], x["sport"]))
+    return selected[:max_items]
 
 
 def log_shadow_watchlist(gc, today_str, intel_text, est_now=None, curated_message=""):
