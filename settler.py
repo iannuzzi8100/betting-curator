@@ -518,7 +518,11 @@ def _grade_straight_bet_deterministic(bet, final_games):
     sel = str(bet.get("selections", "") or "").strip()
     if not sel or ("+" in sel and " + " in sel):
         return None
-    if re.search(r"\b(?:1h|1st\s*half|first\s*half|rebounds?|assists?|shots?|sog|goals?|3-?point(?:ers?)?|3-?pt|3pm|threes?|field\s+goals?|pra|yards|touchdowns?)\b", sel, flags=re.I):
+    if re.search(
+        r"\b(?:1h|1st\s*half|first\s*half|rebounds?|assists?|shots?|sog|goals?|3-?point(?:ers?)?|3-?pt|3pm|threes?|field\s+goals?|pra|yards?|yds|touchdowns?|rush(?:ing)?\s+att(?:empts?)?|pass(?:ing)?\s+att(?:empts?)?|rushing|passing|receiving|receptions?|carries|completions?|interceptions?)\b",
+        sel,
+        flags=re.I,
+    ):
         return None
     # Distinguish player points props (e.g. "Ryan Nugent-Hopkins Total Points Over 0.5") from game totals ("Over 216.5 Total Points")
     if re.search(r"\bpoints?\b", sel, flags=re.I):
@@ -850,7 +854,7 @@ def _grade_player_prop_deterministic(bet, final_games):
         ("PASS_YDS", r"\b(?:passing\s+yards?|pass\s+yards?|pass\s+yds)\b"),
         ("RUSH_YDS", r"\b(?:rushing\s+yards?|rush\s+yards?|rush\s+yds)\b"),
         ("REC_YDS", r"\b(?:receiving\s+yards?|rec\s+yards?|rec\s+yds)\b"),
-        ("CAR", r"\b(?:rushing\s+attempts?|rush\s+attempts?|carries)\b"),
+        ("CAR", r"\b(?:rushing\s+att(?:empts?)?|rush\s+att(?:empts?)?|carries)\b"),
         ("REC", r"\b(?:receptions?|catches)\b"),
         ("COMP", r"\b(?:completions?|pass\s+completions?)\b"),
         ("PRA", r"\b(?:pts\s*\+\s*reb\s*\+\s*ast|points\s*\+\s*rebounds\s*\+\s*assists|pra)\b"),

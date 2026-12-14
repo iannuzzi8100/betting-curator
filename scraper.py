@@ -2820,7 +2820,7 @@ def fetch_espn_quant_matchups_and_props(
                     + ((" -> " + " ".join(tags)) if tags else "")
                 )
 
-            if tot_score >= 70 and tot_pick:
+            if tot_score >= 60 and tot_pick:
                 ts_val, ts_bar, ts_tier = _format_confidence_meter(tot_score)
                 quant_games.append(
                     f"- [{label} TOTAL QUANT] {slot_tag} ({time_est_str}) {matchup} {rec_str} -> {' | '.join(odds_summary)} -> "
@@ -3045,10 +3045,10 @@ def fetch_espn_quant_matchups_and_props(
                                 best_imp_s = s_imp_s
                                 best_is_hrb = s_is_hrb
 
-                        # Strict >=86% bar for ESPN-only real-money props; keep 65-85% props as shadow watch lines for calibration
+                        # Strict >=86% bar for ESPN-only real-money props; keep 60-85% props as shadow watch lines for calibration
                         if best_cur_o is not None and best_p_sc >= 86 and best_p_ver:
                             scored_props.append((best_p_sc, True, p_name, prop_name, best_p_dir, open_line, best_cur_line, best_open_o, best_cur_o, best_p_res, best_is_hrb))
-                        elif best_cur_o is not None and best_p_sc >= 65 and (best_p_ver or 3.0 <= best_imp_s < 7.0):
+                        elif best_cur_o is not None and best_p_sc >= 60 and (best_p_ver or 3.0 <= best_imp_s < 7.0 or best_p_sc >= 68):
                             scored_props.append((best_p_sc, False, p_name, prop_name, best_p_dir, open_line, best_cur_line, best_open_o, best_cur_o, best_p_res, best_is_hrb))
 
                     scored_props.sort(key=lambda x: (1 if x[1] else 0, x[0]), reverse=True)
@@ -3060,7 +3060,7 @@ def fetch_espn_quant_matchups_and_props(
                                 continue
                             ver_emitted += 1
                         else:
-                            if watch_emitted >= 4:
+                            if watch_emitted >= 5:
                                 continue
                             watch_emitted += 1
                         ps_val, ps_bar, ps_tier = _format_confidence_meter(p_score)
