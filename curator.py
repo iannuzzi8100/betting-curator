@@ -106,7 +106,7 @@ def _round_kelly_stake(raw_amt, eff_br):
     return rounded if rounded >= min_st else 0.0
 
 
-def _calc_half_kelly_target(pick_txt, sport_txt, conf_pct, odds_i, eff_br, is_drawdown):
+def _calc_half_kelly_target(pick_txt, sport_txt, conf_pct, odds_i, eff_br, is_drawdown, is_alt_line=False):
     """
     Calibrated Variance-Adjusted Fractional Kelly Wager Sizing:
     - Maps Confidence Meter 70-99% -> empirically calibrated win prob 55.0%-63.0%
@@ -114,6 +114,8 @@ def _calc_half_kelly_target(pick_txt, sport_txt, conf_pct, odds_i, eff_br, is_dr
         * Straight 2-way Moneyline (NBA/NFL/CFB/NCAAM/MLB): 0.50x Kelly
         * High-Variance Leagues (NHL / EPL / UCL / LALIGA): 0.30x Kelly + max 6% drawdown / 8% growth cap
         * Spreads / Totals / Player Props: 0.35x Kelly
+    - Tentpole Postseason Adjusted Lines (`is_alt_line=True`, odds -156 to -225): disciplined event stake
+      capped at 1.0U (5% BR) and floored at min_st so high-probability alt cushions are safely sized without over-risking juice.
     - Hard caps: 15% single / 50% concurrent (Growth) | 10% single / 35% concurrent (Drawdown Brake)
     - $1,000 Goal-Lock Brake: never risk more than needed to cross $1,000.00
     """
@@ -137,9 +139,20 @@ def _calc_half_kelly_target(pick_txt, sport_txt, conf_pct, odds_i, eff_br, is_dr
     b_mult = (odds_i / 100.0) if odds_i > 0 else (100.0 / max(1, abs(odds_i)))
     cp = conf_pct if conf_pct is not None else 74
     p_win = 0.55 + (max(0, min(99, cp) - 70) / 29.0) * 0.08
-    full_kelly = max(0.0, (p_win * b_mult - (1.0 - p_win)) / b_mult) if b_mult > 0 else 0.0
-    adj_kelly = full_kelly * k_mult
-    raw_st = min(eff_br * max_single_pct, eff_br * adj_kelly)
+    if is_alt_line and -225 <= odds_i < -155:
+        # Adjusted postseason cushion: estimate true win prob from odds + small confidence edge, capped at 1.0U (5% BR)
+        imp_p = abs(odds_i) / (abs(odds_i) + 100.0)
+        p_win = min(0.75, max(p_win, imp_p + 0.018))
+        full_kelly = max(0.0, (p_win * b_mult - (1.0 - p_win)) / b_mult) if b_mult > 0 else 0.0
+        adj_kelly = max(0.035, min(0.05, full_kelly * 0.35))
+        max_single_pct = min(max_single_pct, 0.05)
+        min_st, _ = _get_min_stake_and_step(eff_br)
+        raw_st = max(min_st, min(eff_br * max_single_pct, eff_br * adj_kelly))
+    else:
+        full_kelly = max(0.0, (p_win * b_mult - (1.0 - p_win)) / b_mult) if b_mult > 0 else 0.0
+        adj_kelly = full_kelly * k_mult
+        raw_st = min(eff_br * max_single_pct, eff_br * adj_kelly)
+
     if eff_br < 1000.0 and b_mult > 0:
         raw_st = min(raw_st, (1000.0 - eff_br) / b_mult)
     return {
@@ -335,10 +348,10 @@ Recent Bets:
    - **NEVER** include any play below its calibrated floor (no leans, no `PASS` rows). If a window has no qualifying play, simply omit that window.
    - Cover remaining upcoming games strictly after `{est_now.strftime('%I:%M %p EST').lstrip('0')}` in chronological order.
    - {league_rule}
-2. **MARQUEE / PRIMETIME FULL-MARKET BEST-BET MANDATE:**
-   - Section 3 has already scanned ALL Hard Rock Bet markets (Full-Game ML, Spread, Total, 1H, and Player Props) for every major/primetime game and emitted `[MARQUEE BEST BET]` lines for the single highest-confidence qualifying bet in each marquee game.
-   - For every `[MARQUEE BEST BET]` in an allowed league today, include that exact bet and tag it with `[MARQUEE]` right after the league tag: e.g. `8:20 PM EST • Away @ Home (NFL) [MARQUEE] — Pick (-115) — $XX.XX (X.XU) — 84% 💎`.
-   - If a marquee game is marked `[MARQUEE SKIP]`, **OMIT IT COMPLETELY** — never force a weak bet on a primetime game.
+2. **MARQUEE / PLAYOFF / BOWL / CHAMPIONSHIP MANDATE:**
+   - Section 3 has already scanned ALL Hard Rock Bet markets (Full-Game ML, Spread, Total, 1H, Player Props, and **Live Alternate Lines `[ALT LINE]`** for Playoffs, Big Bowls, Championships & Major Tournaments) and emitted `[MARQUEE BEST BET]` lines.
+   - For every `[MARQUEE BEST BET]` in an allowed league today, include that exact bet and tag it with `[MARQUEE]` (plus `[ALT LINE]` if it is a postseason/bowl adjusted line, which is authorized down to `-225`): e.g. `8:00 PM EST • Away @ Home (CFB) [MARQUEE] [ALT LINE] — Away +6.5 (-185) — $XX.XX (X.XU) — 83% 💎`.
+   - Regular-season games marked `[MARQUEE SKIP]` must still be **OMITTED COMPLETELY** — never force a weak regular-season bet.
 3. **CALIBRATED HALF-KELLY & OVERLAP-SAFE WAGER SIZING (CURRENT BR = ${settled_bankroll:.2f} | 1U = ${unit_val:.2f} = 5% BR):**
    - **NO ARTIFICIAL PER-WINDOW PLAY CAP (GOVERNED BY MARKET FLOORS & EXPOSURE CAP):** Include **all** qualifying plays that fit within your concurrent exposure cap (1 game market + optional uncorrelated sharp prop per game). Every play MUST have an explicit `$XX.XX (X.XU)` wager.
    - **HARD CONCURRENT OVERLAP CAP ({max_conc_pct}% BR = ${max_conc_amt:.2f}) & SINGLE-BET CAP ({max_single_pct}% BR = ${max_single_amt:.2f}):** Never let overlapping games exceed {max_conc_pct}% of bankroll at risk simultaneously.
@@ -628,7 +641,8 @@ def _filter_and_size_gemini_slate(txt, ledger_meta, intel_text=""):
             dropped_cnt += 1
             continue
 
-        kp = _calc_half_kelly_target(pick_seg, sport, conf_pct, odds_i, settled_br, is_dd)
+        is_alt_line_pick = bool(re.search(r"\[ALT LINE\]|Tentpole Adjusted|HRB Live Alt Line", f"{clean_hl} {sublines_blob}", flags=re.I))
+        kp = _calc_half_kelly_target(pick_seg, sport, conf_pct, odds_i, settled_br, is_dd, is_alt_line=is_alt_line_pick)
         min_st, _step = _get_min_stake_and_step(settled_br)
         stake = _round_kelly_stake(kp["raw_st"], settled_br)
         if stake < min_st:
@@ -764,10 +778,15 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
         if conf_pct < mq_min_conf:
             continue
 
+        mq_is_alt = "[ALT LINE]" in rest_body
+        m_tb = re.search(r"\[(CFP PLAYOFF|BOWL GAME|CHAMPIONSHIP|SUPER BOWL|NFL PLAYOFF|NBA FINALS|NBA CUP|NBA PLAYOFF|STANLEY CUP|NHL PLAYOFF|MARCH MADNESS|TOURNAMENT|UCL KNOCKOUT|UEL KNOCKOUT)\]", rest_body)
+        mq_badge = m_tb.group(1) if m_tb else ""
+
         m_odds = re.search(r"\(([+-]\d{3,4})\)", pick_str)
         if m_odds:
             o_int = int(m_odds.group(1))
-            if o_int < -155 or o_int > 130:
+            min_o = -225 if mq_is_alt else -155
+            if o_int < min_o or o_int > 130:
                 continue
 
         t_min = _time_to_min(time_est)
@@ -796,6 +815,8 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
             "reasons": reasons_str,
             "game_line": game_line,
             "is_marquee": True,
+            "is_alt_line": mq_is_alt,
+            "tentpole_badge": mq_badge,
         })
 
     # Pass 2: Parse standard [LEAGUE QUANT], [LEAGUE TOTAL QUANT], [SHARP QUANT], [SHARP PROP QUANT], and [QUANT PROP VERIFIED] lines
@@ -1058,7 +1079,10 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
     for item in selected:
         m_o = re.search(r"\(([+-]\d{3,4})\)", item["pick"])
         odds_i = int(m_o.group(1)) if m_o else -110
-        kp = _calc_half_kelly_target(item["pick"], item["league"], item["conf_pct"], odds_i, settled_br, is_dd)
+        kp = _calc_half_kelly_target(
+            item["pick"], item["league"], item["conf_pct"], odds_i, settled_br, is_dd,
+            is_alt_line=bool(item.get("is_alt_line")),
+        )
         item["odds_i"] = odds_i
         item["kelly_f"] = kp["adj_kelly"]
         item["max_single_amt"] = kp["max_single_amt"]
@@ -1103,14 +1127,15 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
     ]
     if not selected:
         out.append("")
-        out.append(f"• Holding — no plays cleared the Tier 1/2 (78%+ confidence) & ${min_st:.2f} Half-Kelly edge floor.")
+        out.append(f"• Holding — no plays cleared the calibrated confidence & ${min_st:.2f} Half-Kelly edge floor.")
     else:
         for idx, p in enumerate(selected, start=1):
-            icon = "🔥" if p["conf_pct"] >= 88 else "💎"
-            mq_tag = " [MARQUEE]" if p.get("is_marquee") else ""
+            icon = "🔥" if p["conf_pct"] >= 88 else ("💎" if p["conf_pct"] >= 78 else "✅")
+            mq_tag = f" [{p['tentpole_badge']}]" if p.get("tentpole_badge") else (" [MARQUEE]" if p.get("is_marquee") else "")
+            alt_tag = " [ALT LINE]" if p.get("is_alt_line") else ""
             out.append("")
             out.append(
-                f"{idx}. {p['time_est']} • {p['matchup']} ({p['league']}){mq_tag} — {p['pick']} — ${p['stake']:.2f} ({p['units']:.1f}U) — {p['conf_pct']}% {icon}"
+                f"{idx}. {p['time_est']} • {p['matchup']} ({p['league']}){mq_tag}{alt_tag} — {p['pick']} — ${p['stake']:.2f} ({p['units']:.1f}U) — {p['conf_pct']}% {icon}"
             )
             out.append(f"   - Game & Line: {p['game_line']}")
             out.append(f"   - Confidence Math: {p['reasons'] or 'Deterministic 6-Pillar Score'} = {p['conf_pct']}% ({p['tier']})")
@@ -1675,6 +1700,7 @@ def format_telegram_slate(curated_message, ledger_meta=None, today_str=None):
             "t_min": t_min,
             "e_min": t_min + _dur_min(sport, pick_seg),
             "wait_lineup": wait_lineup,
+            "is_alt_line": bool(re.search(r"\[ALT LINE\]", body, flags=re.I)),
             "orig_segs": segs,
             "body_clean": body_no_flag,
         })
@@ -1693,7 +1719,10 @@ def format_telegram_slate(curated_message, ledger_meta=None, today_str=None):
         active_plays = [p for p in parsed_plays if not p["is_pass"] and p.get("pick_seg")]
         max_conc_amt = settled_br * max_conc_pct
         for p in active_plays:
-            kp = _calc_half_kelly_target(p["pick_seg"], p["sport"], p["conf_pct"], p["odds_i"], settled_br, is_dd)
+            kp = _calc_half_kelly_target(
+                p["pick_seg"], p["sport"], p["conf_pct"], p["odds_i"], settled_br, is_dd,
+                is_alt_line=bool(p.get("is_alt_line")),
+            )
             p["kelly_f"] = kp["adj_kelly"]
             p["max_single_amt"] = kp["max_single_amt"]
             p["raw_st"] = kp["raw_st"]
