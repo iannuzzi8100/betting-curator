@@ -12,6 +12,7 @@ from googleapiclient.discovery import build
 from google import genai
 from google.genai import types
 import gemini_models
+import quant_signals
 
 load_dotenv()
 
@@ -325,26 +326,27 @@ Recent Bets:
 ### 3. SCRAPED SLATE INTEL (INCLUDES `[MARQUEE BEST BET]` & `[CONFIDENCE METER: XX% ...]` TAGS)
 {intel_text[:95000]}
 
-### 4. STRICT TIER 1 & TIER 2 ONLY + MARQUEE BEST-BET RULES (10 HARD MANDATES):
-1. **STRICT TIER 1 & TIER 2 ONLY (`>= 78%` CONFIDENCE FLOOR — ZERO LOW-CONFIDENCE OR PASS ROWS):**
-   - **ONLY** include plays scoring **Tier 1 (`88%–99%`)** or **Tier 2 (`78%–87%`)** from the pre-computed `[CONFIDENCE METER: XX% ...]` tags in Section 3 across **ALL quant markets**: Full-Game Sides (`[LEAGUE QUANT]`), Deterministic Game Totals (`[LEAGUE TOTAL QUANT]`), L10-Verified Player Props (`[QUANT PROP VERIFIED]`), and `[MARQUEE BEST BET]` tags.
-   - **INTRA-GAME BEST-MARKET SELECTION:** If a game's Full-Game ML/Spread is below `78%`, check its `[LEAGUE TOTAL QUANT]` (Game Total Over/Under) and `[QUANT PROP VERIFIED]` (L10 Boxscore + Injury-Usage Player Props) — pick the single highest-confidence `78%+` bet from that game!
+### 4. DATA-CALIBRATED QUALIFICATION FLOORS + MARQUEE BEST-BET RULES (10 HARD MANDATES):
+1. **CALIBRATED MARKET FLOORS (ZERO LOW-CONFIDENCE OR PASS ROWS):**
+   - **Spreads & Game Totals (`>= 74%` when backed by a proven winning pillar — `HRB Stale Line`, `L5 Form/Pace`, or `Sharp Steam`; otherwise `>= 78%`):** Spreads and Game Totals are our highest-ROI markets (`+7.1% ROI` across `239` shadow plays) — prioritize them!
+   - **Moneylines (`>= 78%`):** Include Tier 1 (`88%–99%`) and Tier 2 (`78%–87%`) Moneylines only.
+   - **Player Props (STRICT BAR: `>= 80%` if backed by Pinnacle/HRB sharp discrepancy `[SHARP PROP QUANT]`, else `>= 86%` `[QUANT PROP VERIFIED]`):** Player Props are historically negative ROI (`-10.0%` shadow) unless backed by a real sharp price gap or elite `86%+` confluence — skip ordinary `74–85%` ESPN props (they are still shadow-graded automatically).
    - **DETERMINISTIC SCORE ANCHOR (ZERO INFLATION):** Copy the exact `[CONFIDENCE METER: XX%]` score from Section 3 verbatim (adjust by at most `-5%` to `+3%` ONLY for verified breaking injury/lineup news; NEVER invent extra bonus points or inflate unverified single-book player props past `75%`).
-   - **NEVER** include any play below `78%` (no Tier 3, no leans, no `PASS` rows). If a window has no `78%+` play, simply omit that window.
+   - **NEVER** include any play below its calibrated floor (no leans, no `PASS` rows). If a window has no qualifying play, simply omit that window.
    - Cover remaining upcoming games strictly after `{est_now.strftime('%I:%M %p EST').lstrip('0')}` in chronological order.
    - {league_rule}
 2. **MARQUEE / PRIMETIME FULL-MARKET BEST-BET MANDATE:**
-   - Section 3 has already scanned ALL Hard Rock Bet markets (Full-Game ML, Spread, Total, 1H, and Player Props) for every major/primetime game and emitted `[MARQUEE BEST BET]` lines for the single highest-confidence bet (`>= 78%`) in each marquee game.
-   - For every `[MARQUEE BEST BET]` (`>= 78%`) in an allowed league today, include that exact highest-confidence bet (whether it is ML, Spread, Total, 1H, or a Player Prop) and tag it with `[MARQUEE]` right after the league tag: e.g. `8:20 PM EST • Away @ Home (NFL) [MARQUEE] — Pick (-115) — $XX.XX (X.XU) — 84% 💎`.
-   - If a marquee game is marked `[MARQUEE SKIP]` (no market cleared `78%`), **OMIT IT COMPLETELY** — never force a weak bet on a primetime game.
+   - Section 3 has already scanned ALL Hard Rock Bet markets (Full-Game ML, Spread, Total, 1H, and Player Props) for every major/primetime game and emitted `[MARQUEE BEST BET]` lines for the single highest-confidence qualifying bet in each marquee game.
+   - For every `[MARQUEE BEST BET]` in an allowed league today, include that exact bet and tag it with `[MARQUEE]` right after the league tag: e.g. `8:20 PM EST • Away @ Home (NFL) [MARQUEE] — Pick (-115) — $XX.XX (X.XU) — 84% 💎`.
+   - If a marquee game is marked `[MARQUEE SKIP]`, **OMIT IT COMPLETELY** — never force a weak bet on a primetime game.
 3. **CALIBRATED HALF-KELLY & OVERLAP-SAFE WAGER SIZING (CURRENT BR = ${settled_bankroll:.2f} | 1U = ${unit_val:.2f} = 5% BR):**
-   - **NO ARTIFICIAL PER-WINDOW PLAY CAP (GOVERNED BY TIER 1/2 & EXPOSURE CAP):** Include **all** qualifying Tier 1 (`88%+`) & Tier 2 (`78%+`) plays that fit within your concurrent exposure cap (1 bet per game). Every play MUST have an explicit `$XX.XX (X.XU)` wager rounded to the nearest `$0.50` (min `$2.00`).
+   - **NO ARTIFICIAL PER-WINDOW PLAY CAP (GOVERNED BY MARKET FLOORS & EXPOSURE CAP):** Include **all** qualifying plays that fit within your concurrent exposure cap (1 game market + optional uncorrelated sharp prop per game). Every play MUST have an explicit `$XX.XX (X.XU)` wager.
    - **HARD CONCURRENT OVERLAP CAP ({max_conc_pct}% BR = ${max_conc_amt:.2f}) & SINGLE-BET CAP ({max_single_pct}% BR = ${max_single_amt:.2f}):** Never let overlapping games exceed {max_conc_pct}% of bankroll at risk simultaneously.
-   - **ODDS-ADJUSTED HALF-KELLY GUIDELINES (0.55x ML | 0.35x Spread/Prop | 0.30x NHL 8% Cap & UCL/La Liga 10% Cap):**
+   - **ODDS-ADJUSTED HALF-KELLY GUIDELINES (0.50x ML | 0.35x Spread/Total/Prop | 0.30x NHL/Soccer Cap):**
      * **🔥 TIER 1 (`88%–99%`):** Up to ~{max_single_pct}% BR (~${stake_t1_solo:.2f}, trimmed slightly on heavier `-130` to `-150` juice or spreads).
-     * **💎 TIER 2 (`78%–87%`):** ~7%–12% BR (~${stake_t2_solo:.2f}), scaled down on heavier juice (`-130+`) or overlapping windows.
+     * **💎 TIER 2 (`78%–87%`) & PROVEN-PILLAR SPREAD/TOTAL (`74%–77%`):** ~5%–12% BR (~${stake_t2_solo:.2f}), scaled down on heavier juice (`-130+`) or overlapping windows.
      * **🎯 $1,000 GOAL-LOCK BRAKE:** Never wager more than needed to reach `$1,000.00` total bankroll.
-     * **⛔ BELOW 78%:** DO NOT OUTPUT (strictly omit).
+     * **⛔ BELOW MARKET FLOOR:** DO NOT OUTPUT (strictly omit).
 4. **100% STRAIGHT-BET COMPOUNDING ENGINE (ZERO SGPs / ZERO PARLAYS):**
    - Recommend **100% Straight Bets** (Moneyline, Spread, Total, 1st-Half, or Straight Player Prop). Never recommend SGPs or Parlays.
 5. **MONEYLINE SWEET-SPOT PRIORITY & "-155 TO +130" BAND:**
@@ -598,17 +600,31 @@ def _filter_and_size_gemini_slate(txt, ledger_meta, intel_text=""):
                 conf_pct = clamped_c
                 anchored_changed = True
 
-        # Quarantine unmodeled single-book Player Props (<= 75%) unless backed by Pinnacle / Multi-Book Consensus OR L10 Quant Prop Verification
-        if _is_player_prop_pick(pick_seg, clean_hl):
-            has_sharp_consensus = bool(intel_hit and intel_hit.get("has_pinnacle")) or bool(
-                re.search(r"Pinnacle|Multi-Book Sharp Consensus|QUANT PROP VERIFIED|L10 Hit Rate", " ".join(blk["sublines"]), flags=re.I)
+        # Data-calibrated market floor:
+        # - Player Props: 80% when backed by Pinnacle/HRB sharp discrepancy, else 86% strict floor
+        # - Spreads & Game Totals: 74% when backed by proven winning pillar (HRB Stale Line / L5 Form / Sharp Steam), else 78%
+        # - Moneylines & Other: 78%
+        sublines_blob = " ".join(blk["sublines"])
+        is_prop_pick = _is_player_prop_pick(pick_seg, clean_hl)
+        is_sharp_prop_pick = is_prop_pick and (
+            bool(intel_hit and intel_hit.get("has_pinnacle"))
+            or bool(quant_signals.SHARP_PROP_BACKED_RE.search(sublines_blob))
+        )
+        if is_prop_pick:
+            has_any_prop_ver = is_sharp_prop_pick or bool(
+                re.search(r"QUANT PROP VERIFIED|L10 Hit Rate", sublines_blob, flags=re.I)
             )
-            if not has_sharp_consensus and (conf_pct is None or conf_pct > 75):
+            if not has_any_prop_ver and (conf_pct is None or conf_pct > 75):
                 conf_pct = 75
                 anchored_changed = True
 
-        # Strict Tier 1 & Tier 2 gate (>= 78% confidence ONLY)
-        if conf_pct is not None and conf_pct < 78:
+        min_req_conf = quant_signals.get_min_conf_floor(
+            pick_seg or clean_hl,
+            reasons_txt=sublines_blob,
+            is_prop=is_prop_pick,
+            is_sharp_prop=is_sharp_prop_pick,
+        )
+        if conf_pct is not None and conf_pct < min_req_conf:
             dropped_cnt += 1
             continue
 
@@ -729,8 +745,6 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
         if not m_cm:
             continue
         conf_pct = min(99, int(m_cm.group(1)))
-        if conf_pct < 78:
-            continue
         tier_txt = m_cm.group(2).strip()
         top_play_full = m_cm.group(3).strip()
 
@@ -740,6 +754,15 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
         if m_pr:
             pick_str = m_pr.group(1).strip()
             reasons_str = m_pr.group(2).strip()
+
+        mq_is_prop = _is_player_prop_pick(pick_str, rest_body)
+        mq_min_conf = quant_signals.get_min_conf_floor(
+            pick_str,
+            reasons_txt=f"{reasons_str} {rest_body}",
+            is_prop=mq_is_prop,
+        )
+        if conf_pct < mq_min_conf:
+            continue
 
         m_odds = re.search(r"\(([+-]\d{3,4})\)", pick_str)
         if m_odds:
@@ -754,7 +777,7 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
         gl_m = re.search(r"\|\s*Game & Line:\s*(.+)$", rest_body)
         game_line = f"{mq_reason} | {gl_m.group(1).strip()}" if gl_m else f"{mq_reason} | {matchup}"
         mk_key = f"{league}:{' '.join(matchup.lower().split())}"
-        mq_bucket = "prop" if _is_player_prop_pick(pick_str, rest_body) else "game"
+        mq_bucket = "prop" if mq_is_prop else "game"
         bk_key = (mk_key, mq_bucket)
         if bk_key in seen_matchups:
             continue
@@ -775,7 +798,8 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
             "is_marquee": True,
         })
 
-    # Pass 2: Parse standard [LEAGUE QUANT], [LEAGUE TOTAL QUANT], [SHARP QUANT], and [QUANT PROP VERIFIED] lines (strictly >= 78%)
+    # Pass 2: Parse standard [LEAGUE QUANT], [LEAGUE TOTAL QUANT], [SHARP QUANT], [SHARP PROP QUANT], and [QUANT PROP VERIFIED] lines
+    # using calibrated market floors (74%+ proven-pillar Spread/Total, 78%+ ML, 80%+ Sharp Prop, 86%+ ESPN Prop).
     # Allow up to 2 independent market buckets per game: 1 Game Market (best of Side/Total/1H) + 1 uncorrelated Player Prop.
     per_game_best = {}
     for bk_k in seen_matchups:
@@ -817,8 +841,6 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
             if not m_cm:
                 continue
             conf_pct = min(99, int(m_cm.group(1)))
-            if conf_pct < 78:
-                continue
             tier_txt = m_cm.group(2).strip()
             top_play_full = (m_cm.group(3) or "").strip()
             pick_str = f"{p_name} {prop_tail}"
@@ -828,6 +850,14 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
                 if m_pr:
                     pick_str = m_pr.group(1).strip()
                     reasons_str = m_pr.group(2).strip()
+            prop_min_conf = quant_signals.get_min_conf_floor(
+                pick_str,
+                reasons_txt=f"{reasons_str} {rest_body}",
+                is_prop=True,
+                is_sharp_prop=False,
+            )
+            if conf_pct < prop_min_conf:
+                continue
             m_odds = re.search(r"\(([+-]\d{3,4})\)", pick_str)
             if m_odds:
                 o_int = int(m_odds.group(1))
@@ -886,8 +916,6 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
         if not m_cm:
             continue
         conf_pct = min(99, int(m_cm.group(1)))
-        if conf_pct < 78:
-            continue
         tier_txt = m_cm.group(2).strip()
         top_play_full = m_cm.group(3).strip()
 
@@ -903,6 +931,15 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
             if m_pr2:
                 pick_str = m_pr2.group(1).strip()
                 reasons_str = m_pr2.group(2).strip()
+
+        req_conf = quant_signals.get_min_conf_floor(
+            pick_str,
+            reasons_txt=f"{reasons_str} {rest_body}",
+            is_prop=is_sharp_prop_q,
+            is_sharp_prop=is_sharp_prop_q,
+        )
+        if conf_pct < req_conf:
+            continue
 
         # Enforce -155 to +130 odds sweet spot & -6.5 spread cap (-7.5 CFB)
         m_odds = re.search(r"\(([+-]\d{3,4})\)", pick_str)
@@ -1576,11 +1613,11 @@ def format_telegram_slate(curated_message, ledger_meta=None, today_str=None):
             cm = re.search(r"\b(\d{2,3})%\s*(🔥|💎|✅)?", sg_unbr)
             if cm and not re.search(r"(BR|BANKROLL|RESULTING)", sg_unbr, flags=re.I):
                 conf_pct = int(cm.group(1))
-                conf_icon = cm.group(2) or ("🔥" if conf_pct >= 88 else "💎")
+                conf_icon = cm.group(2) or ("🔥" if conf_pct >= 88 else ("💎" if conf_pct >= 78 else "✅"))
                 break
 
-        # Strict Tier 1 & Tier 2 gate (>=78% only)
-        if conf_pct is not None and conf_pct < 78:
+        # Calibrated floor gate (upstream filters enforce 74% proven-pillar Spread/Total, 78% ML, 80%/86% Prop)
+        if conf_pct is not None and conf_pct < 74:
             continue
 
         # Extract league, odds, and start time for exact Smart Wager Engine sizing
