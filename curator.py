@@ -114,8 +114,8 @@ def _calc_half_kelly_target(pick_txt, sport_txt, conf_pct, odds_i, eff_br, is_dr
         * Straight 2-way Moneyline (NBA/NFL/CFB/NCAAM/MLB): 0.50x Kelly
         * High-Variance Leagues (NHL / EPL / UCL / LALIGA): 0.30x Kelly + max 6% drawdown / 8% growth cap
         * Spreads / Totals / Player Props: 0.35x Kelly
-    - Tentpole Postseason Adjusted Lines (`is_alt_line=True`, odds -156 to -225): disciplined event stake
-      capped at 1.0U (5% BR) and floored at min_st so high-probability alt cushions are safely sized without over-risking juice.
+    - Tentpole Postseason Adjusted Lines (`is_alt_line=True`, odds -156 to -165): disciplined event stake
+      capped at 1.0U (5% BR) and floored at min_st so cash-flow alt cushions are safely sized without heavy vig drag.
     - Hard caps: 15% single / 50% concurrent (Growth) | 10% single / 35% concurrent (Drawdown Brake)
     - $1,000 Goal-Lock Brake: never risk more than needed to cross $1,000.00
     """
@@ -139,10 +139,11 @@ def _calc_half_kelly_target(pick_txt, sport_txt, conf_pct, odds_i, eff_br, is_dr
     b_mult = (odds_i / 100.0) if odds_i > 0 else (100.0 / max(1, abs(odds_i)))
     cp = conf_pct if conf_pct is not None else 74
     p_win = 0.55 + (max(0, min(99, cp) - 70) / 29.0) * 0.08
-    if is_alt_line and -225 <= odds_i < -155:
-        # Adjusted postseason cushion: estimate true win prob from odds + small confidence edge, capped at 1.0U (5% BR)
+    if is_alt_line and -165 <= odds_i <= -125:
+        # Adjusted postseason cushion (-125 to -165): true win prob reflects the bought cushion (~57-65%),
+        # capped at a disciplined 1.0U (5% BR) and floored at min_st so cash-flow alt lines never drop to $0.
         imp_p = abs(odds_i) / (abs(odds_i) + 100.0)
-        p_win = min(0.75, max(p_win, imp_p + 0.018))
+        p_win = min(0.66, max(p_win, imp_p + 0.018))
         full_kelly = max(0.0, (p_win * b_mult - (1.0 - p_win)) / b_mult) if b_mult > 0 else 0.0
         adj_kelly = max(0.035, min(0.05, full_kelly * 0.35))
         max_single_pct = min(max_single_pct, 0.05)
@@ -151,7 +152,12 @@ def _calc_half_kelly_target(pick_txt, sport_txt, conf_pct, odds_i, eff_br, is_dr
     else:
         full_kelly = max(0.0, (p_win * b_mult - (1.0 - p_win)) / b_mult) if b_mult > 0 else 0.0
         adj_kelly = full_kelly * k_mult
-        raw_st = min(eff_br * max_single_pct, eff_br * adj_kelly)
+        if is_alt_line:
+            max_single_pct = min(max_single_pct, 0.05)
+            min_st, _ = _get_min_stake_and_step(eff_br)
+            raw_st = max(min_st, min(eff_br * max_single_pct, eff_br * adj_kelly))
+        else:
+            raw_st = min(eff_br * max_single_pct, eff_br * adj_kelly)
 
     if eff_br < 1000.0 and b_mult > 0:
         raw_st = min(raw_st, (1000.0 - eff_br) / b_mult)
@@ -350,7 +356,7 @@ Recent Bets:
    - {league_rule}
 2. **MARQUEE / PLAYOFF / BOWL / CHAMPIONSHIP MANDATE:**
    - Section 3 has already scanned ALL Hard Rock Bet markets (Full-Game ML, Spread, Total, 1H, Player Props, and **Live Alternate Lines `[ALT LINE]`** for Playoffs, Big Bowls, Championships & Major Tournaments) and emitted `[MARQUEE BEST BET]` lines.
-   - For every `[MARQUEE BEST BET]` in an allowed league today, include that exact bet and tag it with `[MARQUEE]` (plus `[ALT LINE]` if it is a postseason/bowl adjusted line, which is authorized down to `-225`): e.g. `8:00 PM EST • Away @ Home (CFB) [MARQUEE] [ALT LINE] — Away +6.5 (-185) — $XX.XX (X.XU) — 83% 💎`.
+   - For every `[MARQUEE BEST BET]` in an allowed league today, include that exact bet and tag it with `[MARQUEE]` (plus `[ALT LINE]` if it is a postseason/bowl adjusted line, which is authorized down to `-165`): e.g. `8:00 PM EST • Away @ Home (CFB) [MARQUEE] [ALT LINE] — Away +7.5 (-150) — $XX.XX (X.XU) — 82% 💎`.
    - Regular-season games marked `[MARQUEE SKIP]` must still be **OMITTED COMPLETELY** — never force a weak regular-season bet.
 3. **CALIBRATED HALF-KELLY & OVERLAP-SAFE WAGER SIZING (CURRENT BR = ${settled_bankroll:.2f} | 1U = ${unit_val:.2f} = 5% BR):**
    - **NO ARTIFICIAL PER-WINDOW PLAY CAP (GOVERNED BY MARKET FLOORS & EXPOSURE CAP):** Include **all** qualifying plays that fit within your concurrent exposure cap (1 game market + optional uncorrelated sharp prop per game). Every play MUST have an explicit `$XX.XX (X.XU)` wager.
@@ -642,6 +648,11 @@ def _filter_and_size_gemini_slate(txt, ledger_meta, intel_text=""):
             continue
 
         is_alt_line_pick = bool(re.search(r"\[ALT LINE\]|Tentpole Adjusted|HRB Live Alt Line", f"{clean_hl} {sublines_blob}", flags=re.I))
+        min_allowed_odds = -165 if is_alt_line_pick else -155
+        if odds_i < min_allowed_odds or odds_i > 130:
+            dropped_cnt += 1
+            continue
+
         kp = _calc_half_kelly_target(pick_seg, sport, conf_pct, odds_i, settled_br, is_dd, is_alt_line=is_alt_line_pick)
         min_st, _step = _get_min_stake_and_step(settled_br)
         stake = _round_kelly_stake(kp["raw_st"], settled_br)
@@ -785,7 +796,7 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
         m_odds = re.search(r"\(([+-]\d{3,4})\)", pick_str)
         if m_odds:
             o_int = int(m_odds.group(1))
-            min_o = -225 if mq_is_alt else -155
+            min_o = -165 if mq_is_alt else -155
             if o_int < min_o or o_int > 130:
                 continue
 
