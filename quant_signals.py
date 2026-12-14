@@ -615,8 +615,8 @@ PILLAR_PATTERNS = {
     "mod_ml": r"ModFav ML",
     "bpi_ev": r"BPI/FPI \+",
     "torvik_ev": r"Torvik AdjEff",
-    "l5_form": r"(?:Major L5 Form|L5 Edge|Hot L5)",
-    "sharp_steam": r"Sharp Steam",
+    "l5_form": r"(?:Major L5 Form|L5 Edge|Hot L5|L5 Total Pace)",
+    "sharp_steam": r"(?:Sharp Steam|Sharp Total Steam|Sharp Under Steam)",
     "b2b_fatigue": r"(?:0d-Rest B2B|3-in-4 Fatigue)",
     "goalie_edge": r"(?:NHL Goalie Mismatch|Goalie GSAx)",
     "home_road_split": r"(?:Home/Road Split|Road Warrior Split)",
@@ -629,6 +629,57 @@ PILLAR_PATTERNS = {
     "sharp_novig_ev": r"Sharp No-Vig",
     "hrb_stale_line": r"HRB Stale Line",
 }
+
+PROVEN_WINNING_PILLAR_RE = re.compile(
+    r"(?:HRB Stale Line|Major L5 Form|L5 Edge|Hot L5|L5 Total Pace|Sharp Steam|Sharp Total Steam|Sharp Under Steam)",
+    flags=re.I,
+)
+SHARP_PROP_BACKED_RE = re.compile(
+    r"(?:SHARP PROP QUANT|Pinnacle|Sharp No-Vig|HRB Stale Line|Multi-Book Sharp Consensus)",
+    flags=re.I,
+)
+
+
+def classify_pick_market_type(pick_txt):
+    """Lightweight market classifier aligned with dashboard/curator ('Player Prop', 'Game Total', 'Moneyline', 'Spread', 'Other')."""
+    s = str(pick_txt or "").strip()
+    low = s.lower()
+    if re.search(
+        r"\b(assists?|points?|rebounds?|threes?|3-?point(?:ers?|\s+field\s+goals?)?|3-?pt|3pm|field\s+goals?|shots?|sog|passing|rushing|receiving|yards?|receptions?|touchdowns?|hits|strikeouts?|saves|pra|pts|reb|ast|goals\s+over|goals\s+under)\b",
+        low,
+    ):
+        return "Player Prop"
+    if re.search(r"^(?:over|under)\s+\d+(?:\.\d+)?\b", low) or re.search(
+        r"[—–-]\s*(?:over|under)\s+\d+(?:\.\d+)?\b", low
+    ) or re.search(r"\b(?:over|under)\s+\d+(?:\.\d+)?\s*(?:total|goals?)?\s*(?:\([+-]\d{3,4}\))?$", low):
+        return "Game Total"
+    if re.search(r"\b(ml|moneyline|to\s+win)\b", low):
+        return "Moneyline"
+    if re.search(r"(?<![A-Za-z0-9])[+-]\d+(?:\.\d+)?(?:\s*\([+-]\d{3,4}\)|\s*$)", s):
+        return "Spread"
+    return "Other"
+
+
+def get_min_conf_floor(pick_txt, reasons_txt="", is_prop=False, is_sharp_prop=False):
+    """
+    Data-calibrated real-money confidence floor from the 456-play Shadow Grading Log:
+    - Player Props: 80% when backed by live Pinnacle / HRB Stale Line sharp discrepancy, else 86% strict floor
+      (all 65-85% props continue to be shadow-logged for ongoing calibration).
+    - Spreads & Game Totals: 74% when backed by >= 1 of the 3 proven winning pillars
+      (HRB Stale Line, L5 Form/Pace, or Sharp Steam — excluding chased steam), else 78%.
+    - Moneylines & Other: 78%.
+    """
+    mkt = "Player Prop" if is_prop else classify_pick_market_type(pick_txt)
+    r_blob = str(reasons_txt or "")
+    if mkt == "Player Prop":
+        has_sharp_edge = bool(is_sharp_prop) or bool(SHARP_PROP_BACKED_RE.search(r_blob))
+        return 80 if has_sharp_edge else 86
+    if mkt in ("Spread", "Game Total"):
+        is_chased = bool(re.search(r"Chased|ALREADY STEAMED|DO NOT CHASE", r_blob, flags=re.I))
+        if not is_chased and PROVEN_WINNING_PILLAR_RE.search(r_blob):
+            return 74
+        return 78
+    return 78
 
 
 def _parse_shadow_clv(row):
@@ -674,13 +725,13 @@ def _dedup_shadow_rows(shadow_rows):
 
 def compute_pillar_weights_from_rows(shadow_rows, min_total_graded=25, min_pillar_n=8):
     """
-    Computes bounded Bayesian-shrunk weight multipliers [0.55, 1.35] for each Confidence Meter pillar
+    Computes bounded Bayesian-shrunk weight multipliers [0.55, 1.30] for each Confidence Meter pillar
     from historical `Shadow Grading Log` rows (`[Date, Sport, Market, Selection, Odds, Conf%, Pillars, Execution, Result, FlatPL, ScoreNote, GradedAt, CLV%]`).
-    Blends empirical Win Rate with Closing Line Value (CLV%) when >= 4 CLV samples exist.
+    Blends break-even-centered empirical Win Rate (52.4% baseline), shrunk Flat ROI%, and CLV% tiebreaker.
     Learns across Placed, Skipped, and Watchlist shadow rows (deduplicated).
     Returns (weights: dict[pillar_key -> float], summary_note: str).
     """
-    stats = {k: {"w": 0, "l": 0, "clv_sum": 0.0, "clv_n": 0} for k in PILLAR_PATTERNS}
+    stats = {k: {"w": 0, "l": 0, "pl": 0.0, "clv_sum": 0.0, "clv_n": 0} for k in PILLAR_PATTERNS}
     total_graded = 0
     deduped_rows = _dedup_shadow_rows(shadow_rows)
 
@@ -691,12 +742,17 @@ def compute_pillar_weights_from_rows(shadow_rows, min_total_graded=25, min_pilla
         total_graded += 1
         pillars_txt = str(r[6] or "")
         clv_val = _parse_shadow_clv(r)
+        try:
+            pl_val = float(str(r[9] if len(r) > 9 else "0").replace("+", "").replace("u", "").strip() or 0.0)
+        except Exception:
+            pl_val = 0.91 if res_l == "won" else -1.0
         for p_key, pat in PILLAR_PATTERNS.items():
             if re.search(pat, pillars_txt, flags=re.I):
                 if res_l == "won":
                     stats[p_key]["w"] += 1
                 else:
                     stats[p_key]["l"] += 1
+                stats[p_key]["pl"] += pl_val
                 if clv_val is not None:
                     stats[p_key]["clv_sum"] += clv_val
                     stats[p_key]["clv_n"] += 1
@@ -707,25 +763,27 @@ def compute_pillar_weights_from_rows(shadow_rows, min_total_graded=25, min_pilla
 
     adjusted_notes = []
     prior_n = 10.0
-    prior_wr = 0.55
+    prior_wr = 0.524  # -110 break-even win rate
     for p_key, st in stats.items():
         n = st["w"] + st["l"]
         if n < min_pillar_n:
             continue
-        # Bayesian shrunk win rate toward 55% baseline
+        # Bayesian shrunk win rate toward -110 break-even & shrunk flat ROI toward 0%
         shrunk_wr = (st["w"] + prior_n * prior_wr) / (n + prior_n)
+        shrunk_roi = st["pl"] / (n + prior_n)
         clv_adj = 0.0
         if st["clv_n"] >= 4:
             avg_clv = st["clv_sum"] / st["clv_n"]
-            clv_adj = max(-0.15, min(0.15, avg_clv * 0.025))
-        # Map win-rate deviation + CLV bonus into [0.55, 1.35]
-        mult = 1.0 + (shrunk_wr - prior_wr) * 2.5 + clv_adj
-        mult = round(max(0.55, min(1.35, mult)), 2)
+            clv_adj = max(-0.08, min(0.08, avg_clv * 0.02))
+        # Map win-rate + flat-ROI deviation + CLV tiebreaker into [0.55, 1.30]
+        mult = 1.0 + (shrunk_wr - prior_wr) * 4.5 + shrunk_roi * 2.5 + clv_adj
+        mult = round(max(0.55, min(1.30, mult)), 2)
         weights[p_key] = mult
         if abs(mult - 1.0) >= 0.05:
             raw_wr = round((st["w"] / n) * 100.0, 1)
+            raw_roi = round((st["pl"] / n) * 100.0, 1)
             clv_sfx = f", CLV {st['clv_sum'] / st['clv_n']:+.1f}%" if st["clv_n"] >= 4 else ""
-            adjusted_notes.append(f"{p_key}:{mult:.2f}x ({st['w']}W-{st['l']}L {raw_wr}%{clv_sfx})")
+            adjusted_notes.append(f"{p_key}:{mult:.2f}x ({st['w']}W-{st['l']}L {raw_wr}%, ROI {raw_roi:+.1f}%{clv_sfx})")
 
     if adjusted_notes:
         return weights, f"Self-Calibrated ({total_graded} shadow plays): " + ", ".join(adjusted_notes)

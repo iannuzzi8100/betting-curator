@@ -267,7 +267,10 @@ def _build_marquee_best_bet_lines(marquee_meta):
     """
     For every detected marquee/primetime game, pick the single highest-confidence bet across
     ALL scanned markets (Full-Game ML/Spread/Total, 1H Spread/Total, Player Props, and Prop Steam).
-    - Emits [MARQUEE BEST BET] ONLY if the #1 candidate clears Tier 1 (>=88%) or Tier 2 (>=78%).
+    - Emits [MARQUEE BEST BET] ONLY if a candidate clears its calibrated market floor:
+      * Spread / Game Total backed by proven winning pillar (HRB Stale Line / L5 Form / Sharp Steam): >= 74%
+      * Moneyline / Other: >= 78%
+      * Player Prop: >= 80% (Pinnacle/HRB sharp discrepancy) or >= 86% (ESPN-only L10 prop)
     - Otherwise emits [MARQUEE SKIP] so the curator omits the game cleanly instead of forcing a weak bet.
     """
     best_lines = []
@@ -283,13 +286,32 @@ def _build_marquee_best_bet_lines(marquee_meta):
 
         if not cands:
             best_lines.append(
-                f"- [MARQUEE SKIP] [{label}] ({time_est}) {matchup} ({reason}) -> No playable market cleared Tier 2 (78%+) — SKIP"
+                f"- [MARQUEE SKIP] [{label}] ({time_est}) {matchup} ({reason}) -> No playable market cleared calibrated floor — SKIP"
             )
             continue
 
-        best = max(cands, key=lambda c: (c.get("score", 0), 1 if c.get("market") == "Full Game" else 0))
-        b_score = int(best.get("score", 0))
-        if b_score >= 78:
+        def _cand_min_floor(c):
+            mkt_s = str(c.get("market", "") or "")
+            is_p = "prop" in mkt_s.lower()
+            is_sp = is_p and bool(quant_signals.SHARP_PROP_BACKED_RE.search(str(c.get("reasons", "") or "")))
+            return quant_signals.get_min_conf_floor(
+                c.get("pick", ""),
+                reasons_txt=c.get("reasons", ""),
+                is_prop=is_p,
+                is_sharp_prop=is_sp,
+            )
+
+        qualified = [c for c in cands if int(c.get("score", 0)) >= _cand_min_floor(c)]
+        if qualified:
+            best = max(
+                qualified,
+                key=lambda c: (
+                    int(c.get("score", 0)) - _cand_min_floor(c),
+                    int(c.get("score", 0)),
+                    1 if c.get("market") in ("Full Game", "Game Total") else 0,
+                ),
+            )
+            b_score = int(best.get("score", 0))
             sc_val, sc_bar, sc_tier = _format_confidence_meter(b_score)
             gl_parts = [p for p in (rec_str, odds_summary) if p]
             gl_str = " | ".join(gl_parts) if gl_parts else matchup
@@ -300,9 +322,12 @@ def _build_marquee_best_bet_lines(marquee_meta):
                 f"| Game & Line: {gl_str}"
             )
         else:
+            best = max(cands, key=lambda c: int(c.get("score", 0)))
+            b_score = int(best.get("score", 0))
+            req_f = _cand_min_floor(best)
             best_lines.append(
                 f"- [MARQUEE SKIP] [{label}] ({time_est}) {matchup} ({reason}) -> "
-                f"Highest market ({best.get('pick', 'N/A')}) scored {b_score}% (<78% Tier 2 floor) — SKIP"
+                f"Highest market ({best.get('pick', 'N/A')}) scored {b_score}% (<{req_f}% calibrated floor) — SKIP"
             )
     return best_lines
 
@@ -1772,8 +1797,8 @@ def _compute_matchup_confidence(
                     reasons.append("Hard Rock Price Tax (-6)")
 
         # Guardrails: no high tier without an independent edge, and chased steam is strictly PASS
-        if indep_edges == 0 and score > 75:
-            score = 75
+        if indep_edges == 0 and score > 73:
+            score = 73
         if is_chased_steam and score > 62:
             score = 62
 
@@ -1806,6 +1831,7 @@ def _compute_total_confidence(
     injury_info=None,
     tags=None,
     hrb_tax=None,
+    pillar_weights=None,
 ):
     """
     Deterministic 0-99 Confidence Meter for Full-Game Totals (Over / Under) across NBA, NCAAM, NFL, CFB, NHL & Soccer.
@@ -1814,11 +1840,16 @@ def _compute_total_confidence(
     2. Combined L5 Game-Total Scoring Pace vs Posted O/U
     3. Season Scoring Tempo Confirmation (avg PF + PA vs Posted O/U)
     4. Situational Totals Drivers (Outdoor NFL/CFB Weather, Dual B2B/3-in-4 Fatigue, NHL Goalie Duel SV%/GSAx, Key Offensive Outs)
-    5. Odds Sweet-Spot & Multi-Signal Confluence (requires >= 2 independent signals to clear 75%).
+    5. Odds Sweet-Spot & Multi-Signal Confluence (requires >= 2 independent signals to clear 74%).
     Returns (best_score: int, best_pick: str, best_reasons: list[str]) or (0, "", []).
     """
     if t_close is None or t_close <= 0:
         return 0, "", []
+
+    pw = pillar_weights or {}
+
+    def _tw(pts, key):
+        return int(round(pts * float(pw.get(key, 1.0))))
 
     lbl = str(label or "").upper()
     is_low_scoring = lbl == "NHL" or lbl in SOCCER_LABELS
@@ -1865,10 +1896,11 @@ def _compute_total_confidence(
                 reasons.append(f"Late Chased Total Steam {t_open:g}->{t_close:g} (-25)")
             elif mag >= steam_min:
                 if aligned:
-                    score += 14
+                    pts = _tw(14, "sharp_steam")
+                    score += pts
                     pillars += 1
                     indep_edges += 1
-                    reasons.append(f"Sharp Total Steam {t_open:g}->{t_close:g} (+14)")
+                    reasons.append(f"Sharp Total Steam {t_open:g}->{t_close:g} (+{pts})")
                 else:
                     score -= 12
                     reasons.append(f"Fighting Reverse Total Steam {t_open:g}->{t_close:g} (-12)")
@@ -1879,15 +1911,17 @@ def _compute_total_confidence(
             hi_th = 0.85 if is_low_scoring else (6.0 if is_fb else 9.0)
             mid_th = 0.45 if is_low_scoring else (3.5 if is_fb else 5.5)
             if pace_diff >= hi_th:
-                score += 12
+                pts = _tw(12, "l5_form")
+                score += pts
                 pillars += 1
                 indep_edges += 1
-                reasons.append(f"L5 Total Pace {exp_l5:.1f} vs {t_close:g} (+12)")
+                reasons.append(f"L5 Total Pace {exp_l5:.1f} vs {t_close:g} (+{pts})")
             elif pace_diff >= mid_th:
-                score += 8
+                pts = _tw(8, "l5_form")
+                score += pts
                 pillars += 1
                 indep_edges += 1
-                reasons.append(f"L5 Total Pace {exp_l5:.1f} vs {t_close:g} (+8)")
+                reasons.append(f"L5 Total Pace {exp_l5:.1f} vs {t_close:g} (+{pts})")
             elif pace_diff <= -mid_th:
                 score -= 8
                 reasons.append(f"L5 Pace Opposes {side_lbl} ({exp_l5:.1f}) (-8)")
@@ -1988,9 +2022,9 @@ def _compute_total_confidence(
                 score -= 6
                 reasons.append("Hard Rock Price Tax (-6)")
 
-        # Guardrails: strictly require >= 2 independent signals to clear Tier 2 (>=78%)
-        if indep_edges < 2 and score > 75:
-            score = 75
+        # Guardrails: strictly require >= 2 independent signals to clear calibrated Spread/Total floor (>=74%)
+        if indep_edges < 2 and score > 73:
+            score = 73
         if is_chased and score > 62:
             score = 62
 
@@ -2677,6 +2711,7 @@ def fetch_espn_quant_matchups_and_props(
                     injury_info=injury_info,
                     tags=tags,
                     hrb_tax=hrb_tax,
+                    pillar_weights=pillar_weights,
                 )
             except Exception:
                 tot_score, tot_pick, tot_reasons = 0, "", []
@@ -2729,7 +2764,7 @@ def fetch_espn_quant_matchups_and_props(
                                 "reasons": fg_reasons,
                             })
 
-                if tot_score >= 78 and tot_pick:
+                if tot_score >= 74 and tot_pick:
                     mq_entry["candidates"].append({
                         "score": tot_score,
                         "pick": tot_pick,
@@ -2785,7 +2820,7 @@ def fetch_espn_quant_matchups_and_props(
                     + ((" -> " + " ".join(tags)) if tags else "")
                 )
 
-            if tot_score >= 78 and tot_pick:
+            if tot_score >= 70 and tot_pick:
                 ts_val, ts_bar, ts_tier = _format_confidence_meter(tot_score)
                 quant_games.append(
                     f"- [{label} TOTAL QUANT] {slot_tag} ({time_est_str}) {matchup} {rec_str} -> {' | '.join(odds_summary)} -> "
@@ -2998,7 +3033,7 @@ def fetch_espn_quant_matchups_and_props(
                             if s_tax_pen < 0 and sc_i > 0:
                                 sc_i = max(25, sc_i + s_tax_pen)
                                 rs_i = list(rs_i) + ["Hard Rock Price Tax (-6)"]
-                                ver_i = bool(ver_i) and (sc_i >= 78)
+                                ver_i = bool(ver_i) and (sc_i >= 86)
                             if sc_i > best_p_sc:
                                 best_p_sc = sc_i
                                 best_p_res = rs_i
@@ -3010,9 +3045,10 @@ def fetch_espn_quant_matchups_and_props(
                                 best_imp_s = s_imp_s
                                 best_is_hrb = s_is_hrb
 
-                        if best_cur_o is not None and best_p_sc >= 78 and best_p_ver:
+                        # Strict >=86% bar for ESPN-only real-money props; keep 65-85% props as shadow watch lines for calibration
+                        if best_cur_o is not None and best_p_sc >= 86 and best_p_ver:
                             scored_props.append((best_p_sc, True, p_name, prop_name, best_p_dir, open_line, best_cur_line, best_open_o, best_cur_o, best_p_res, best_is_hrb))
-                        elif best_cur_o is not None and 3.0 <= best_imp_s < 7.0 and best_p_sc >= 65:
+                        elif best_cur_o is not None and best_p_sc >= 65 and (best_p_ver or 3.0 <= best_imp_s < 7.0):
                             scored_props.append((best_p_sc, False, p_name, prop_name, best_p_dir, open_line, best_cur_line, best_open_o, best_cur_o, best_p_res, best_is_hrb))
 
                     scored_props.sort(key=lambda x: (1 if x[1] else 0, x[0]), reverse=True)
@@ -3024,7 +3060,7 @@ def fetch_espn_quant_matchups_and_props(
                                 continue
                             ver_emitted += 1
                         else:
-                            if watch_emitted >= 2:
+                            if watch_emitted >= 4:
                                 continue
                             watch_emitted += 1
                         ps_val, ps_bar, ps_tier = _format_confidence_meter(p_score)
