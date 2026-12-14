@@ -266,15 +266,16 @@ def get_docs_service():
 def _select_tentpole_adjusted_line(entry):
     """
     For Tentpole Postseason Events (CFP Playoffs, Big Bowls, NFL Playoffs, NBA/NHL Playoffs & Cup,
-    March Madness, Conference/Cup Championships), finds the highest-confidence directionally aligned
+    March Madness, Conference/Cup Championships), finds the highest-cash-flow directionally aligned
     adjusted/alternate line when standard main lines are too tightly priced to clear our regular floor.
 
-    1. First scans live Hard Rock Bet `alt_rungs` (from OddsPapi at 0 extra credits) priced between -225 and +115,
-       aligning with our top quant directional lean (Spread/ML side or Over/Under total) and scoring by
-       Pinnacle no-vig fair win probability, EV%, and football key-number crossing (3, 7, 10).
-    2. Falls back to mathematically stepping our highest-confidence quant candidate by a safe buffer
-       (+3.5 to +6.5 on CFB/NFL spreads or ±4.5 on totals; +4.0 to +5.5 on basketball; ±0.5/1.0 on NHL/Soccer)
-       tagged [ALT LINE] when live alt rungs aren't in the feed.
+    1. First scans live Hard Rock Bet `alt_rungs` (from OddsPapi at 0 extra credits) priced between -165 and +115
+       (cash-flow sweet spot -130 to -160, avoiding heavy -190/-225 vig traps that erase 2+ wins on a loss),
+       aligning with our top quant directional lean (Spread/ML side or Over/Under total) and ranking by
+       Pinnacle no-vig EV%, football key-number crossings (3, 7, 10), and disciplined win probability.
+    2. Falls back to mathematically stepping our highest-confidence quant candidate by a clean cash-flow cushion
+       (+3.0pt football/basketball spread or ±3.0pt total at ~-150; ±0.5pt NHL/Soccer) tagged [ALT LINE]
+       when live alt rungs aren't in the feed.
     """
     label = str(entry.get("label", "") or "").upper()
     a_name = str(entry.get("a_name", "") or "").strip()
@@ -317,9 +318,11 @@ def _select_tentpole_adjusted_line(entry):
                     lean_team_score = sc
                     lean_team_reasons = rs
 
-    # 1. Scan LIVE Hard Rock Bet alternate spreads & totals (-225 to +115)
+    # 1. Scan LIVE Hard Rock Bet alternate spreads & totals (-165 to +115 cash-flow band)
     best_live = None
     best_live_rank = (-999.0, -999.0)
+    best_live_relaxed = None
+    best_live_relaxed_rank = (-999.0, -999.0)
     main_sp_h = entry.get("main_spread")  # home spread float or None
     main_tot = entry.get("main_total")    # total float or None
 
@@ -330,8 +333,8 @@ def _select_tentpole_adjusted_line(entry):
         r_price = rung.get("hr_price")
         if r_pt is None or r_price is None:
             continue
-        # Adjusted-line sweet spot: strong win probability (-225 to -130) or aligned slight alt (+115 max)
-        if r_price < -225 or r_price > 115:
+        # Cash-flow optimized alt band: -165 max juice (break-even <= 62.3%) to +115
+        if r_price < -165 or r_price > 115:
             continue
 
         # Check alignment with our quant directional lean (prefer alt lines that BUY safety in our lean's direction)
@@ -345,13 +348,13 @@ def _select_tentpole_adjusted_line(entry):
                 aligned = True
                 lean_sc = max(64, lean_team_score)
                 lean_rs = lean_team_reasons
-            elif not lean_team and r_price <= -145:
+            elif not lean_team and r_price <= -130:
                 aligned = True
             if main_sp_h is not None:
                 base_pt = main_sp_h if (h_name and r_side.lower() == h_name.lower()) else -main_sp_h
                 safety_pts = float(r_pt) - float(base_pt)
             # Only buy safety (positive points cushion) or small favorite discount
-            if safety_pts < 1.5 and r_price < -150:
+            if safety_pts < 1.0 and r_price < -140:
                 continue
             if safety_pts < 0.5 and not (lean_team and lean_team_score >= 70):
                 continue
@@ -360,11 +363,11 @@ def _select_tentpole_adjusted_line(entry):
                 aligned = True
                 lean_sc = max(64, lean_tot_score)
                 lean_rs = lean_tot_reasons
-            elif not lean_tot_side and r_price <= -145:
+            elif not lean_tot_side and r_price <= -130:
                 aligned = True
             if main_tot is not None:
                 safety_pts = (float(main_tot) - float(r_pt)) if r_side.lower() == "over" else (float(r_pt) - float(main_tot))
-            if safety_pts < 1.5 and not is_low_scoring and r_price < -150:
+            if safety_pts < 1.0 and not is_low_scoring and r_price < -140:
                 continue
             if safety_pts < 0.5 and not (lean_tot_side and lean_tot_score >= 70):
                 continue
@@ -378,64 +381,84 @@ def _select_tentpole_adjusted_line(entry):
         hr_imp = (abs(r_price) / (abs(r_price) + 100.0)) if r_price < 0 else (100.0 / (r_price + 100.0))
         pin_fp = rung.get("pin_fair_prob")  # 0..1 or None
         ev_pct = rung.get("ev_pct")         # float % or None
-        est_prob = float(pin_fp) if pin_fp is not None else min(0.74, hr_imp * 0.97)
-        if est_prob < 0.58:
+        est_prob = float(pin_fp) if pin_fp is not None else min(0.66, hr_imp * 0.975)
+        if est_prob < 0.54:
+            continue
+        # Reject extreme negative-EV alt traps when Pinnacle fair odds are available
+        if ev_pct is not None and float(ev_pct) < -4.0:
             continue
 
-        # Score the adjusted line (target 78-89% confidence for genuine 62-72% fair-prob alt cushions)
+        # Score the adjusted line for positive cash-flow compounding (EV% & key numbers first, not raw heavy juice)
         key_bonus = 0.0
         if is_fb and r_kind == "spreads" and main_sp_h is not None:
             base_pt = main_sp_h if (h_name and r_side.lower() == h_name.lower()) else -main_sp_h
             for kn in (-7.0, -3.0, 0.0, 3.0, 7.0, 10.0):
                 if base_pt < kn < float(r_pt):
-                    key_bonus += 2.5
+                    key_bonus += 3.0
 
-        ev_bonus = max(-4.0, min(6.0, float(ev_pct))) if ev_pct is not None else 0.0
-        # Prefer -155 to -205 cushion sweet spot (high win probability without extreme -225 tax)
-        odds_pref = 3.0 if (-205 <= r_price <= -145) else (1.5 if (-225 <= r_price < -205) else 0.5)
-        rank_val = (est_prob * 100.0) + ev_bonus * 1.5 + key_bonus + odds_pref + (lean_sc - 65) * 0.45
+        ev_val = float(ev_pct) if ev_pct is not None else -1.5
+        ev_bonus = max(-6.0, min(8.0, ev_val))
+        # Sweet spot: -130 to -160 balances high hit rate with ~0.63U-0.77U return per win
+        if -160 <= r_price <= -130:
+            odds_pref = 3.5
+        elif -129 <= r_price <= 115:
+            odds_pref = 2.0
+        else:  # -165 to -161
+            odds_pref = 1.0
+        prob_term = (est_prob - 0.54) * 35.0
+        rank_val = (ev_bonus * 4.0) + key_bonus + odds_pref + prob_term + (lean_sc - 65) * 0.45
 
-        if rank_val > best_live_rank[0]:
-            best_live_rank = (rank_val, est_prob)
-            conf_sc = max(78, min(90, int(round(68 + (est_prob - 0.55) * 95 + min(4.0, key_bonus) + max(0.0, ev_bonus * 0.6)))))
-            if r_kind == "spreads":
-                pt_fmt = f"{float(r_pt):+g}"
-                pick_str = f"{r_side} {pt_fmt} ({r_price:+d})"
-                mkt_lbl = "Alt Spread [ALT LINE]"
-            else:
-                pick_str = f"{r_side} {float(r_pt):g} ({r_price:+d})"
-                mkt_lbl = "Alt Total [ALT LINE]"
-            r_parts = [f"HRB Live Alt Line ({safety_pts:+.1f}pt cushion)" if safety_pts > 0 else "HRB Live Alt Line"]
-            if pin_fp is not None:
-                r_parts.append(f"Pinnacle Fair {pin_fp*100:.1f}%")
-            if ev_pct is not None and ev_pct >= -1.5:
-                r_parts.append(f"EV {ev_pct:+.1f}%")
-            if key_bonus > 0:
-                r_parts.append("Crosses Football Key Number(s)")
-            if lean_rs:
-                r_parts.append(f"Aligned Quant Lean: {lean_rs[:110]}")
-            best_live = {
-                "score": conf_sc,
-                "pick": pick_str,
-                "market": mkt_lbl,
-                "reasons": ", ".join(r_parts),
-                "is_alt_line": True,
-            }
+        conf_sc = max(78, min(89, int(round(72 + (est_prob - 0.54) * 75 + min(4.0, key_bonus) + max(0.0, ev_bonus * 0.8)))))
+        if r_kind == "spreads":
+            pt_fmt = f"{float(r_pt):+g}"
+            pick_str = f"{r_side} {pt_fmt} ({r_price:+d})"
+            mkt_lbl = "Alt Spread [ALT LINE]"
+        else:
+            pick_str = f"{r_side} {float(r_pt):g} ({r_price:+d})"
+            mkt_lbl = "Alt Total [ALT LINE]"
+        r_parts = [f"HRB Live Alt Line ({safety_pts:+.1f}pt cushion)" if safety_pts > 0 else "HRB Live Alt Line"]
+        if pin_fp is not None:
+            r_parts.append(f"Pinnacle Fair {pin_fp*100:.1f}%")
+        if ev_pct is not None and ev_pct >= -2.5:
+            r_parts.append(f"EV {ev_pct:+.1f}%")
+        if key_bonus > 0:
+            r_parts.append("Crosses Football Key Number(s)")
+        if lean_rs:
+            r_parts.append(f"Aligned Quant Lean: {lean_rs[:110]}")
+        cand_obj = {
+            "score": conf_sc,
+            "pick": pick_str,
+            "market": mkt_lbl,
+            "reasons": ", ".join(r_parts),
+            "is_alt_line": True,
+        }
+
+        is_clean_ev = (ev_pct is None) or (float(ev_pct) >= -2.5)
+        if is_clean_ev:
+            if (rank_val, est_prob) > best_live_rank:
+                best_live_rank = (rank_val, est_prob)
+                best_live = cand_obj
+        else:
+            if (rank_val, est_prob) > best_live_relaxed_rank:
+                best_live_relaxed_rank = (rank_val, est_prob)
+                best_live_relaxed = cand_obj
 
     if best_live is not None:
         return best_live
+    if best_live_relaxed is not None:
+        return best_live_relaxed
 
     # 2. Deterministic Stepped Alternate-Line Fallback (when OddsPapi alt rungs weren't available for this event)
-    # Choose the stronger directional lean (Side vs Total) and step it by a disciplined cushion (~ -175 to -195 fair range)
+    # Choose the stronger directional lean (Side vs Total) and step by a cash-flow cushion (~ -150 fair range)
     use_total = (lean_tot_side is not None) and (lean_tot_score >= lean_team_score) and (main_tot is not None)
     if not use_total and lean_team and main_sp_h is not None:
         base_pt = main_sp_h if (h_name and lean_team.lower() == h_name.lower()) else -main_sp_h
-        step_pts = 4.0 if is_fb else (4.5 if is_bball else 1.0)
+        step_pts = 3.0 if is_fb else (3.0 if is_bball else 0.5)
         # Snap to .5 hook so alt spread never pushes
         alt_pt = round((base_pt + step_pts) * 2.0) / 2.0
         if alt_pt == int(alt_pt):
             alt_pt += 0.5
-        est_odds = -180 if is_fb else (-185 if is_bball else -175)
+        est_odds = -150 if is_fb else (-155 if is_bball else -150)
         pick_str = f"{lean_team} {alt_pt:+g} ({est_odds:+d})"
         r_str = f"Tentpole Adjusted Spread (+{alt_pt - base_pt:.1f}pt cushion vs {base_pt:+g}; verify exact HRB alt price)"
         if lean_team_reasons:
@@ -450,12 +473,12 @@ def _select_tentpole_adjusted_line(entry):
 
     if main_tot is not None:
         t_side = lean_tot_side or "Under"
-        step_pts = 4.5 if is_fb else (5.0 if is_bball else 0.5)
+        step_pts = 3.0 if is_fb else (3.0 if is_bball else 0.5)
         alt_tot = (float(main_tot) - step_pts) if t_side == "Over" else (float(main_tot) + step_pts)
         alt_tot = round(alt_tot * 2.0) / 2.0
         if alt_tot == int(alt_tot):
             alt_tot += 0.5 if t_side == "Under" else -0.5
-        est_odds = -175 if is_fb else -180
+        est_odds = -150 if is_fb else -155
         pick_str = f"{t_side} {alt_tot:g} ({est_odds:+d})"
         r_str = f"Tentpole Adjusted Total ({step_pts:+.1f}pt cushion vs {float(main_tot):g}; verify exact HRB alt price)"
         if lean_tot_reasons:
