@@ -148,7 +148,41 @@ def reconcile_sheet_balance(delta=None, target_cash=None, note=""):
     return {"bet_id": bet_id, "delta": delta_r, "new_br": new_br, "new_cash": new_cash}
 
 
+def void_bets_in_sheet(bet_ids):
+    """Delete specified BET-XXX row(s) cleanly (bottom-to-top) for full-refund cashouts/voids."""
+    targets = {str(b).strip().upper() for b in (bet_ids or []) if str(b).strip()}
+    if not targets:
+        return []
+    ws = _get_tracker_ws()
+    all_vals = ws.get_all_values()
+    header_idx = next((i for i, r in enumerate(all_vals) if "Bet ID" in r and "Result" in r), 15)
+
+    matches = []
+    for idx, r in enumerate(all_vals[header_idx + 1 :], start=header_idx + 2):
+        if not r:
+            continue
+        bid = str(r[0]).strip().upper()
+        if bid in targets:
+            sel = str(r[5]).strip() if len(r) > 5 else ""
+            stake = _parse_num(r[8]) if len(r) > 8 else 0.0
+            matches.append((idx, bid, sel, stake))
+
+    removed = []
+    for r_idx, bid, sel, stake in sorted(matches, key=lambda x: x[0], reverse=True):
+        ws.delete_rows(r_idx)
+        print(f"Removed {bid} (row {r_idx}, stake=${stake:.2f}, {sel}) — full refund / void.")
+        removed.append(bid)
+    if not removed:
+        print(f"No matching rows found for VOID_BET_ID={sorted(targets)}.")
+    return removed
+
+
 def main():
+    raw_void = str(os.environ.get("VOID_BET_ID", "") or "").strip()
+    if raw_void:
+        void_ids = [x.strip() for x in raw_void.split(",") if x.strip()]
+        void_bets_in_sheet(void_ids)
+
     raw_delta = str(os.environ.get("RECONCILE_DELTA", "") or "").strip()
     raw_target = str(os.environ.get("RECONCILE_TARGET_CASH", "") or "").strip()
     note = str(os.environ.get("RECONCILE_NOTE", "") or "").strip()
@@ -156,7 +190,8 @@ def main():
     delta = _parse_num(raw_delta) if raw_delta else None
     target_cash = _parse_num(raw_target) if raw_target else None
     if delta is None and target_cash is None:
-        print("RECONCILE_DELTA and RECONCILE_TARGET_CASH both empty; skipping.")
+        if not raw_void:
+            print("VOID_BET_ID, RECONCILE_DELTA, and RECONCILE_TARGET_CASH all empty; skipping.")
         return
     reconcile_sheet_balance(delta=delta, target_cash=target_cash, note=note)
 
