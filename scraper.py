@@ -2089,6 +2089,15 @@ def fetch_espn_quant_matchups_and_props(
                 continue
             if e.get("status", {}).get("type", {}).get("state", "") in ("in", "post"):
                 continue
+            # Strictly keep events whose EST kickoff/tipoff date is today (ESPN CFB Bowl Week ignores single-day dates=)
+            raw_ev_dt = e.get("date", "")
+            if raw_ev_dt:
+                try:
+                    ev_dt_est = datetime.datetime.fromisoformat(raw_ev_dt.replace("Z", "+00:00")).astimezone(est_tz)
+                    if ev_dt_est.strftime("%Y%m%d") != today_ymd:
+                        continue
+                except Exception:
+                    pass
             # Skip unlined FCS / mid-major NCAAM games so we only score bettable markets
             if groups in ("81", "50") and not ((e.get("competitions") or [{}])[0].get("odds")):
                 continue
