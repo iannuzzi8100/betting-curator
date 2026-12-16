@@ -3675,7 +3675,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       const rawSport = (play.sport && play.sport !== "CFB") ? play.sport : (fb.sport || play.sport);
       const sport = normalizeSport(rawSport || "NBA");
       const rawSel = play.selection || "";
-      const selections = stripEmojis((rawSel && !/^[•·].*[—–]/.test(rawSel)) ? rawSel : (fb.selection || rawSel));
+      let sel = (rawSel && !/^[•·].*[—–]/.test(rawSel)) ? rawSel : (fb.selection || rawSel);
+      // Ensure Game Totals include "Away @ Home — " so ESPN settlement is always unambiguous
+      if (/^(?:over|under)\s+\d+(?:\.\d+)?\b/i.test(sel) && play.title) {
+        const mMatch = String(play.title).match(/[•·]\s*([^•·—–()]+@\s*[^•·—–()]+?)\s*(?:\([^)]+\))?(?:\s*\[[^\]]+\])*\s*[—–]/);
+        if (mMatch && mMatch[1]) {
+          sel = `${mMatch[1].trim()} — ${sel}`;
+        }
+      }
+      const selections = stripEmojis(sel);
       const oddsNum = Number(play.odds != null ? play.odds : (fb.odds != null ? fb.odds : -110));
       const odds = oddsNum > 0 ? `+${oddsNum}` : `${oddsNum}`;
       const stake = Number(play.stake || 0);

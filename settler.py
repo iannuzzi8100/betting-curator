@@ -657,50 +657,68 @@ def _grade_straight_bet_deterministic(bet, final_games):
             picked_side = p_sib
             corrected_sport = sibling_sp
 
-    # Exact kickoff-time fallback for bare Game Totals logged without team names (e.g. "Under 38.5 (8:20 PM EST)")
+    # Exact kickoff-time fallback ONLY for genuinely bare Game Totals logged without team names (e.g. "Under 38.5 (8:20 PM EST)").
+    # NEVER fire when the bet already names specific teams (has_explicit_matchup), and NEVER guess while any
+    # same-tipoff game in the same league/date is still in progress.
     if (
         not matched_game
+        and not has_explicit_matchup
         and sel_time_min is not None
         and re.match(r"^(?:over|under)\s+\d+(?:\.\d+)?\b", sel_clean, flags=re.I)
     ):
-        exact_time_hits = [
-            g for g, g_est_date in date_scoped_games
-            if (not bet_date_clean or g_est_date == bet_date_clean)
-            and g.get("start_minutes_est") is not None
-            and abs(int(g["start_minutes_est"]) - sel_time_min) <= 15
-        ]
-        # Deduplicate by matchup in case the same event was fetched across 2 ESPN date endpoints
-        uniq_hits = {g.get("matchup"): g for g in exact_time_hits}
-        if len(uniq_hits) == 1:
-            matched_game = next(iter(uniq_hits.values()))
-            picked_side = None
-        elif len(uniq_hits) > 1:
-            m_bare_ou = re.match(r"^(?:over|under)\s+(\d+(?:\.\d+)?)\b", sel_clean, flags=re.I)
-            if m_bare_ou:
-                bet_tot = float(m_bare_ou.group(1))
-                scored_tot = []
-                pc_cache = {}
-                pc_lookups = 0
-                for cand_g in uniq_hits.values():
-                    raw_ct = (cand_g.get("closing_odds") or {}).get("total")
-                    if raw_ct is None and pc_lookups < 15 and cand_g.get("espn_path") and cand_g.get("event_id"):
-                        pc_lookups += 1
-                        extra_cl = _fetch_espn_closing_odds(cand_g.get("espn_path"), cand_g.get("event_id"), cache=pc_cache)
-                        if extra_cl:
-                            cand_g.setdefault("closing_odds", {}).update(extra_cl)
-                            raw_ct = cand_g["closing_odds"].get("total")
-                    if raw_ct is None:
-                        continue
-                    try:
-                        c_tot = float(re.sub(r"[^0-9.]", "", str(raw_ct)))
-                        scored_tot.append((abs(c_tot - bet_tot), cand_g))
-                    except Exception:
-                        continue
-                scored_tot.sort(key=lambda x: x[0])
-                if scored_tot and scored_tot[0][0] <= 3.5:
-                    if len(scored_tot) == 1 or (scored_tot[1][0] - scored_tot[0][0]) >= 2.0:
-                        matched_game = scored_tot[0][1]
-                        picked_side = None
+        has_uncompleted_same_tip = False
+        for g in final_games:
+            if g.get("completed"):
+                continue
+            g_league = _canonical_sport(g.get("league", ""))
+            if sp and sp != "MULTI-SPORT" and g_league and g_league != sp:
+                continue
+            g_est_date = str(g.get("game_date_est") or g.get("date") or "").replace("-", "").strip()
+            if bet_date_clean and g_est_date and g_est_date != bet_date_clean:
+                continue
+            if g.get("start_minutes_est") is not None and abs(int(g["start_minutes_est"]) - sel_time_min) <= 15:
+                has_uncompleted_same_tip = True
+                break
+
+        if not has_uncompleted_same_tip:
+            exact_time_hits = [
+                g for g, g_est_date in date_scoped_games
+                if (not bet_date_clean or g_est_date == bet_date_clean)
+                and g.get("start_minutes_est") is not None
+                and abs(int(g["start_minutes_est"]) - sel_time_min) <= 15
+            ]
+            # Deduplicate by matchup in case the same event was fetched across 2 ESPN date endpoints
+            uniq_hits = {g.get("matchup"): g for g in exact_time_hits}
+            if len(uniq_hits) == 1:
+                matched_game = next(iter(uniq_hits.values()))
+                picked_side = None
+            elif len(uniq_hits) > 1:
+                m_bare_ou = re.match(r"^(?:over|under)\s+(\d+(?:\.\d+)?)\b", sel_clean, flags=re.I)
+                if m_bare_ou:
+                    bet_tot = float(m_bare_ou.group(1))
+                    scored_tot = []
+                    pc_cache = {}
+                    pc_lookups = 0
+                    for cand_g in uniq_hits.values():
+                        raw_ct = (cand_g.get("closing_odds") or {}).get("total")
+                        if raw_ct is None and pc_lookups < 15 and cand_g.get("espn_path") and cand_g.get("event_id"):
+                            pc_lookups += 1
+                            extra_cl = _fetch_espn_closing_odds(cand_g.get("espn_path"), cand_g.get("event_id"), cache=pc_cache)
+                            if extra_cl:
+                                cand_g.setdefault("closing_odds", {}).update(extra_cl)
+                                raw_ct = cand_g["closing_odds"].get("total")
+                        if raw_ct is None:
+                            continue
+                        try:
+                            c_tot = float(re.sub(r"[^0-9.]", "", str(raw_ct)))
+                            scored_tot.append((abs(c_tot - bet_tot), cand_g))
+                        except Exception:
+                            continue
+                    scored_tot.sort(key=lambda x: x[0])
+                    if scored_tot and scored_tot[0][0] <= 1.5:
+                        if len(scored_tot) == 1 or (scored_tot[1][0] - scored_tot[0][0]) >= 2.0:
+                            matched_game = scored_tot[0][1]
+                            picked_side = None
 
     if not matched_game:
         return None
@@ -1088,7 +1106,7 @@ GRADING RULES:
 7. For moneylines (e.g., "Toledo ML", "Tennessee TO WIN"), verify the selected team's score is strictly greater than the opponent's score. For Soccer/EPL/UCL 3-way moneylines (team to win), a draw is "Lost" (not Push).
 8. For point spreads (e.g., "Middle Tennessee -7.5", "Kentucky +4.5", "Oregon State -7.0"), compute (selected_team_score + spread) vs opponent_score: > opponent is "Won", < opponent is "Lost", exact equality is "Push".
 9. For player props (e.g., "Over 0.5 Points", "Under 2.5 3-Point Field Goals", "Over 1.5 Shots", "Over 22.5 Points"), check the player's entry in "player_boxscore" on the completed game (NHL: PTS = G + A, Shots = SOG; NBA/NCAAM: PTS, REB, AST, 3PM, PRA). If the game is completed and the player is in "player_boxscore", grade strictly against the prop line.
-10. STRICT DATE & KICKOFF GUARDRAIL: NEVER grade a bet against a game whose "game_date_est" is earlier than the bet's "date", and NEVER guess a different game's kickoff time for a total bet without team names (if the exact kickoff time "start_time_est" does not uniquely match a completed game on that date, keep the bet "Pending").
+10. STRICT DATE, TEAM & KICKOFF GUARDRAIL: NEVER grade a bet against a game whose "game_date_est" is earlier than the bet's "date". NEVER grade a bet that names specific teams ("Away @ Home") against a different game — if the named teams are not completed in ESPN SCOREBOARD DATA, return "Pending". For a bare total without team names, NEVER guess when multiple games tip off at that time or any same-tip game is still in progress; return "Pending" unless there is 1 unambiguous completed game.
 
 TAGGING RULES:
 - If result is "Won", select the single best matching "WIN: ..." tag from ALLOWED_EDGE_TAGS based on the bet's notes and structure.
@@ -1854,7 +1872,9 @@ def _enrich_bare_totals_from_curated_history(workbook, pending_bets):
             hits.append((diff, 0 if (bet_time is not None and c_time is not None) else 1, matchup))
 
         hits.sort(key=lambda x: (x[0], x[1]))
-        if hits and (len(hits) == 1 or (hits[1][0] - hits[0][0]) >= 1.5):
+        is_exact_unique = bool(hits and hits[0][0] == 0.0 and (len(hits) == 1 or hits[1][0] >= 0.5))
+        is_fuzzy_unique = bool(hits and (len(hits) == 1 or (hits[1][0] - hits[0][0]) >= 1.5))
+        if is_exact_unique or is_fuzzy_unique:
             matchup = hits[0][2]
             new_sel = f"{matchup} — {b['selections'].strip()}"
             b["selections"] = new_sel
@@ -2415,7 +2435,8 @@ def run_settlement(notify_telegram=True):
                 "bet_type": row[col_type] if col_type is not None else "",
                 "selections": row[col_selections],
                 "odds": row[col_odds].strip() if (col_odds is not None and len(row) > col_odds) else "",
-                "notes": row[col_notes] if (col_notes is not None and len(row) > col_notes) else ""
+                "notes": row[col_notes] if (col_notes is not None and len(row) > col_notes) else "",
+                "orig_result": result_val,
             })
 
     updated_count = 0
@@ -2435,12 +2456,20 @@ def run_settlement(notify_telegram=True):
         dates_needed.add((now_utc - timedelta(days=1)).strftime("%Y%m%d"))
 
         _enrich_bare_totals_from_curated_history(workbook, pending_bets)
+        # Persist newly enriched bare Game Total matchup names immediately so sheet & dashboard never show bare totals
+        for b_enr in pending_bets:
+            if col_selections is not None and b_enr.get("enriched_selection"):
+                try:
+                    sheet.update_cell(b_enr["row_index"], col_selections + 1, b_enr["enriched_selection"])
+                except Exception as enr_exc:
+                    print(f"Warning: Could not persist enriched selection for {b_enr.get('bet_id')}: {enr_exc}", flush=True)
 
         print(f"Found {len(pending_bets)} pending/regrade bet(s). Fetching ESPN scores for {sorted(dates_needed)}...", flush=True)
         final_games = fetch_final_scores(sorted(dates_needed), pending_bets=pending_bets)
         print(f"Retrieved {len(final_games)} scoreboard records from ESPN.", flush=True)
 
         settlements = grade_pending_bets(pending_bets, final_games)
+        settled_rows = set()
 
         for s in settlements:
             row_num = s.get("row_index")
@@ -2452,6 +2481,7 @@ def run_settlement(notify_telegram=True):
             print(f"Audit -> {bet_id} (Row {row_num}): {new_result} | Tag: {edge_tag} | {note}", flush=True)
 
             if new_result in ["Won", "Lost", "Push"]:
+                settled_rows.add(row_num)
                 sheet.update_cell(row_num, col_result + 1, new_result)
                 if col_sport is not None and s.get("corrected_sport"):
                     sheet.update_cell(row_num, col_sport + 1, s["corrected_sport"])
@@ -2493,6 +2523,23 @@ def run_settlement(notify_telegram=True):
                     icon = "⚪"
 
                 settled_lines.append(f"{icon} *{bet_id}* ({new_result}) — {note}")
+                updated_count += 1
+
+        # If an explicitly re-graded bet was previously mis-graded while its real game is still Pending, revert cleanly
+        for b_rg in pending_bets:
+            rg_bid = str(b_rg.get("bet_id", "")).strip().upper()
+            rg_row = b_rg["row_index"]
+            if rg_bid in regrade_ids and rg_row not in settled_rows and b_rg.get("orig_result") != "pending":
+                print(f"Regrade Revert -> {rg_bid} (Row {rg_row}): real game not final yet; resetting Result -> Pending", flush=True)
+                sheet.update_cell(rg_row, col_result + 1, "Pending")
+                if col_notes is not None:
+                    old_n = all_values[rg_row - 1][col_notes] if len(all_values[rg_row - 1]) > col_notes else ""
+                    clean_n = re.sub(r"\s*\|\s*\[Settled:[^\]]*\]", "", old_n).strip()
+                    clean_n = re.sub(r"^\[Settled:[^\]]*\]\s*\|?\s*", "", clean_n).strip()
+                    clean_n = re.sub(r"\s*\|\s*\[CLV:[^\]]*\]", "", clean_n).strip()
+                    sheet.update_cell(rg_row, col_notes + 1, clean_n)
+                if col_tag is not None:
+                    sheet.update_cell(rg_row, col_tag + 1, "")
                 updated_count += 1
 
     print(f"Settlement run complete. Updated {updated_count} ticket(s).", flush=True)
