@@ -558,7 +558,7 @@ def _build_marquee_best_bet_lines(marquee_meta):
 
         if chosen:
             b_score = int(chosen.get("score", 0))
-            sc_val, sc_bar, sc_tier = _format_confidence_meter(b_score)
+            sc_val, sc_bar, sc_tier = _format_confidence_meter(b_score, min_floor=_cand_min_floor(chosen))
             gl_parts = [p for p in (rec_str, odds_summary) if p]
             gl_str = " | ".join(gl_parts) if gl_parts else matchup
             badge_str = f" [{tentpole_badge}]" if tentpole_badge else ""
@@ -1190,7 +1190,12 @@ def fetch_hardrock_odds_and_props():
                 f"- [{sport_key}] {mq_prefix}{away} @ {home} ({commence}) [SharpRef: {sharp_label}] -> {' ; '.join(hr_summary)}{ev_banner}"
             )
             if best_sharp_game is not None:
-                sc_v, sc_b, sc_t = _format_confidence_meter(best_sharp_game["score"])
+                bg_floor = quant_signals.get_min_conf_floor(
+                    best_sharp_game["pick"],
+                    reasons_txt=best_sharp_game["reasons"],
+                    is_prop=False,
+                )
+                sc_v, sc_b, sc_t = _format_confidence_meter(best_sharp_game["score"], min_floor=bg_floor)
                 game_lines.append(
                     f"- [{sport_lbl} SHARP QUANT] {slot_tag} ({time_est_str}) {away} @ {home} -> "
                     f"[HRB LIVE] HRB {best_sharp_game['market']} vs {sharp_label} -> "
@@ -1290,7 +1295,12 @@ def fetch_hardrock_odds_and_props():
                         pt_fmt = f"{o_pt:+.1f}" if m_key == "spreads_h1" else f"{o_pt}"
                         h1_pick = f"{o_name} {pt_fmt} 1H ({o_price:+d})" if m_key == "spreads_h1" else f"1H {o_name} {pt_fmt} ({o_price:+d})"
                         if c_score >= 65:
-                            sc_v, sc_b, sc_t = _format_confidence_meter(c_score)
+                            h1_floor = quant_signals.get_min_conf_floor(
+                                h1_pick,
+                                reasons_txt=", ".join(c_reasons),
+                                is_prop=False,
+                            )
+                            sc_v, sc_b, sc_t = _format_confidence_meter(c_score, min_floor=h1_floor)
                             cm_str = f" [CONFIDENCE METER: {sc_v}% | {sc_b} | {sc_t}]"
                             if ev_is_today_est:
                                 game_lines.append(
@@ -1402,7 +1412,13 @@ def fetch_hardrock_odds_and_props():
                     cm_str = ""
                     prop_pick = f"{player} {side} {hr_pt} {m_disp} ({hr_price:+d})"
                     if c_score >= 65:
-                        sc_v, sc_b, sc_t = _format_confidence_meter(c_score)
+                        sp_floor = quant_signals.get_min_conf_floor(
+                            prop_pick,
+                            reasons_txt=", ".join(c_reasons),
+                            is_prop=True,
+                            is_sharp_prop=True,
+                        )
+                        sc_v, sc_b, sc_t = _format_confidence_meter(c_score, min_floor=sp_floor)
                         cm_str = f" [CONFIDENCE METER: {sc_v}% | {sc_b} | {sc_t}]"
                         if ev_is_today_est:
                             prop_lines.append(
@@ -1455,16 +1471,19 @@ def _safe_float_line(val):
         return None
 
 
-def _format_confidence_meter(score):
+def _format_confidence_meter(score, min_floor=78):
     score = max(25, min(99, int(round(score))))
     filled = max(1, min(10, int(round(score / 10.0))))
     bar = "█" * filled + "░" * (10 - filled)
-    if score >= 88:
+    floor_i = int(round(min_floor)) if min_floor is not None else 78
+    if score >= 88 and score >= floor_i:
         tier = "🔥 TIER 1: MAX HAMMER"
-    elif score >= 78:
+    elif score >= 78 and score >= floor_i:
         tier = "💎 TIER 2: STRONG CONVICTION"
+    elif score >= floor_i:
+        tier = "✅ TIER 3: CALIBRATED EDGE"
     else:
-        tier = "⛔ PASS (<78% — Tier 1 & 2 Only)"
+        tier = f"⛔ PASS (<{floor_i}% Floor)"
     return score, bar, tier
 
 
@@ -2185,7 +2204,8 @@ def _compute_matchup_confidence(
             best_pick_label = pick_str
             best_reasons = reasons
 
-    final_score, bar, tier = _format_confidence_meter(best_score)
+    g_floor = quant_signals.get_min_conf_floor(best_pick_label, reasons_txt=", ".join(best_reasons), is_prop=False)
+    final_score, bar, tier = _format_confidence_meter(best_score, min_floor=g_floor)
     return f"[CONFIDENCE METER: {final_score}% | {bar} | {tier} -> Top Play: {best_pick_label} ({', '.join(best_reasons)})]"
 
 
@@ -3208,7 +3228,8 @@ def fetch_espn_quant_matchups_and_props(
                 )
 
             if tot_score >= 60 and tot_pick:
-                ts_val, ts_bar, ts_tier = _format_confidence_meter(tot_score)
+                t_floor = quant_signals.get_min_conf_floor(tot_pick, reasons_txt=", ".join(tot_reasons), is_prop=False)
+                ts_val, ts_bar, ts_tier = _format_confidence_meter(tot_score, min_floor=t_floor)
                 quant_games.append(
                     f"- [{label} TOTAL QUANT] {slot_tag} ({time_est_str}) {matchup} {rec_str} -> {' | '.join(odds_summary)} -> "
                     f"[CONFIDENCE METER: {ts_val}% | {ts_bar} | {ts_tier} -> Top Play: {tot_pick} ({', '.join(tot_reasons)})]"
@@ -3450,7 +3471,15 @@ def fetch_espn_quant_matchups_and_props(
                             if watch_emitted >= 5:
                                 continue
                             watch_emitted += 1
-                        ps_val, ps_bar, ps_tier = _format_confidence_meter(p_score)
+                        p_reasons_str = ", ".join(p_reasons)
+                        p_is_sharp = bool(quant_signals.SHARP_PROP_BACKED_RE.search(p_reasons_str))
+                        p_floor = quant_signals.get_min_conf_floor(
+                            f"{p_name} {dir_side} {cur_line:g}",
+                            reasons_txt=p_reasons_str,
+                            is_prop=True,
+                            is_sharp_prop=p_is_sharp,
+                        )
+                        ps_val, ps_bar, ps_tier = _format_confidence_meter(p_score, min_floor=p_floor)
                         clean_pn = prop_name.replace("Total ", "")
                         ver_tag = "[QUANT PROP VERIFIED] " if is_ver else ""
                         open_txt = f"[Open {open_line} ({open_odds:+d}) -> Now {cur_line} ({cur_odds:+d})] " if open_odds is not None else ""
