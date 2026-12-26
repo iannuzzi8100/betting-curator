@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import calendar
 import datetime
 import requests
 from dotenv import load_dotenv
@@ -735,13 +736,83 @@ def _extract_hrb_game_entry(g, hr_book):
     return entry
 
 
+ODDS_API_CACHE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "odds_api_cache.json")
+ODDS_API_DAILY_PACE_CREDITS = 15
+PRIMETIME_US_SPORTS = (
+    "basketball_nba",
+    "icehockey_nhl",
+    "americanfootball_nfl",
+    "americanfootball_ncaaf",
+)
+
+
+def _load_odds_api_cache():
+    try:
+        if os.path.exists(ODDS_API_CACHE_PATH):
+            with open(ODDS_API_CACHE_PATH, "r", encoding="utf-8") as cf:
+                data = json.load(cf)
+                if isinstance(data, dict):
+                    return data
+    except Exception:
+        pass
+    return {}
+
+
+def _save_odds_api_cache(cache_obj):
+    try:
+        with open(ODDS_API_CACHE_PATH, "w", encoding="utf-8") as cf:
+            json.dump(cache_obj, cf)
+    except Exception:
+        pass
+
+
+def _days_remaining_in_utc_month(now_utc):
+    days_in_month = calendar.monthrange(now_utc.year, now_utc.month)[1]
+    return max(1, days_in_month - now_utc.day)
+
+
+def _rebuild_hrb_game_map_from_bulk(bulk_cache):
+    hrb_game_map = {}
+    for _sport_key, sport_lbl, games in bulk_cache or []:
+        for g in games or []:
+            books = g.get("bookmakers", []) or []
+            hr_book = next((b for b in books if b.get("key") == "hardrockbet"), None)
+            if not hr_book:
+                continue
+            ent = _extract_hrb_game_entry(g, hr_book)
+            hrb_game_map.setdefault(sport_lbl, []).append(ent)
+    return hrb_game_map
+
+
+def _should_run_primetime_odds_api_refresh(cache, now_utc, est_today_str):
+    """
+    Allows 1 bonus 5PM+ EST refresh of core US primetime sports ONLY when
+    remaining monthly credits are strictly ahead of the 15-credit/day pace.
+    """
+    est_now = now_utc.astimezone(datetime.timezone(datetime.timedelta(hours=-5)))
+    if est_now.hour < 17:
+        return False
+    if cache.get("est_date") != est_today_str:
+        return False
+    if cache.get("last_primetime_fetch_utc"):
+        return False
+    rem_c = cache.get("remaining_credits")
+    if rem_c is None:
+        return False
+    days_left = _days_remaining_in_utc_month(now_utc)
+    return int(rem_c) > (days_left * ODDS_API_DAILY_PACE_CREDITS + ODDS_API_DAILY_PACE_CREDITS)
+
+
 def _fetch_hrb_bulk_and_prop_overlay(now_utc, cutoff_utc, est_today_str):
     """
-    Runs The Odds API bulk game fetch (bookmakers=hardrockbet + sharp consensus) and credit-safe
-    per-event player prop fetch ONCE before ESPN quant scoring.
-    - Conserves free-tier 500-credit/month quota: bulk game lines always run first; per-event props
-      only run when x-requests-remaining > 80 and cap at 3 games/sport (4 if >250 credits left).
-    - Caches raw JSON responses so Sharp +EV & Marquee scoring reuses them with 0 duplicate calls.
+    Runs The Odds API bulk game fetch (bookmakers=hardrockbet + 6 sharp books) with a
+    daily local cache (odds_api_cache.json) so 500 free monthly credits last all month:
+    - Morning run (1st pull of the EST day): fresh bulk lines across all active sports (~11-17 cr).
+    - Midday / settlement-triggered reruns: 0-credit cache hit.
+    - 5:00 PM+ EST primetime run: optional refresh of remaining NBA/NHL/NFL/CFB games ONLY
+      when remaining_credits > days_left_in_month * 15 + 15.
+    - Hybrid split: skips expensive per-event props (7-8 cr/game) whenever ODDSPAPI_API_KEY
+      is configured, letting OddsPapi supply 1H & player props at 1 req/fixture instead.
     """
     hrb_game_map = {}
     hrb_prop_map = {}
@@ -749,13 +820,54 @@ def _fetch_hrb_bulk_and_prop_overlay(now_utc, cutoff_utc, est_today_str):
     prop_event_cache = []
     fetch_errors = []
     rem_quota = None
+    odds_api_meta = {"cached": False, "cache_age_min": 0, "mode": "disabled"}
 
     if not ODDS_API_KEY:
-        return hrb_game_map, hrb_prop_map, bulk_cache, prop_event_cache, rem_quota, fetch_errors
+        return hrb_game_map, hrb_prop_map, bulk_cache, prop_event_cache, rem_quota, fetch_errors, odds_api_meta
 
-    # Phase 1: Bulk game odds across all active sports (highest ROI per credit: 1-3 credits per entire sport)
+    cur_month_utc = now_utc.strftime("%Y-%m")
+    cache = _load_odds_api_cache()
+    if cache.get("month") != cur_month_utc:
+        cache = {"month": cur_month_utc}
+
+    # Short-circuit if we already know this UTC month's Odds API quota is exhausted (resets 1st of month UTC)
+    if cache.get("remaining_credits") == 0 and not cache.get("bulk_cache"):
+        odds_api_meta["mode"] = "exhausted"
+        return hrb_game_map, hrb_prop_map, bulk_cache, prop_event_cache, 0, fetch_errors, odds_api_meta
+
+    have_today_cache = (
+        cache.get("est_date") == est_today_str
+        and isinstance(cache.get("bulk_cache"), list)
+        and len(cache.get("bulk_cache")) > 0
+    )
+    do_primetime_refresh = have_today_cache and _should_run_primetime_odds_api_refresh(cache, now_utc, est_today_str)
+
+    # 0-credit cache hit for midday / settlement reruns (and evening runs when not ahead of monthly pace)
+    if have_today_cache and not do_primetime_refresh:
+        bulk_cache = [tuple(x) for x in cache.get("bulk_cache", [])]
+        hrb_game_map = _rebuild_hrb_game_map_from_bulk(bulk_cache)
+        rem_quota = cache.get("remaining_credits")
+        age_min = 0
+        last_ts = cache.get("last_primetime_fetch_utc") or cache.get("last_full_fetch_utc") or ""
+        if last_ts:
+            try:
+                age_min = max(0, int((now_utc - datetime.datetime.fromisoformat(last_ts)).total_seconds() // 60))
+            except Exception:
+                age_min = 0
+        odds_api_meta = {"cached": True, "cache_age_min": age_min, "mode": "cached"}
+        return hrb_game_map, hrb_prop_map, bulk_cache, prop_event_cache, rem_quota, fetch_errors, odds_api_meta
+
+    if cache.get("remaining_credits") == 0:
+        odds_api_meta["mode"] = "exhausted"
+        return hrb_game_map, hrb_prop_map, bulk_cache, prop_event_cache, 0, fetch_errors, odds_api_meta
+
+    # Phase 1: Bulk game odds across either all active sports (morning) or core US primetime sports (5PM+ bonus)
+    sports_to_scan = list(PRIMETIME_US_SPORTS) if do_primetime_refresh else list(SPORTS_ODDS_KEYS)
+    existing_by_sport = {x[0]: tuple(x) for x in cache.get("bulk_cache", [])} if do_primetime_refresh else {}
     per_sport_prop_candidates = []
-    for sport_key in SPORTS_ODDS_KEYS:
+    quota_exhausted = False
+
+    for sport_key in sports_to_scan:
         sport_lbl = SPORT_KEY_TO_LABEL.get(sport_key, sport_key.upper())
         # 0-credit pre-check: /v4/sports/{sport}/events is FREE in The Odds API and prevents spending credits on off-days
         try:
@@ -779,6 +891,9 @@ def _fetch_hrb_bulk_and_prop_overlay(now_utc, cutoff_utc, est_today_str):
                 err_msg = f"- [{sport_key}] Odds API events auth/quota HTTP {ev_check_resp.status_code}: {str(getattr(ev_check_resp, 'text', ''))[:140]}"
                 print(err_msg)
                 fetch_errors.append(err_msg)
+                if "OUT_OF_USAGE_CREDITS" in str(getattr(ev_check_resp, "text", "")):
+                    quota_exhausted = True
+                    rem_quota = 0
                 break
         except Exception:
             pass
@@ -803,10 +918,16 @@ def _fetch_hrb_bulk_and_prop_overlay(now_utc, cutoff_utc, est_today_str):
                 print(err_msg)
                 fetch_errors.append(err_msg)
                 if resp.status_code in (401, 429):
+                    if "OUT_OF_USAGE_CREDITS" in str(getattr(resp, "text", "")):
+                        quota_exhausted = True
+                        rem_quota = 0
                     break
                 continue
             games = resp.json() or []
-            bulk_cache.append((sport_key, sport_lbl, games))
+            if do_primetime_refresh:
+                existing_by_sport[sport_key] = (sport_key, sport_lbl, games)
+            else:
+                bulk_cache.append((sport_key, sport_lbl, games))
 
             todays_evs = []
             for g in games:
@@ -815,7 +936,8 @@ def _fetch_hrb_bulk_and_prop_overlay(now_utc, cutoff_utc, est_today_str):
                 if not hr_book:
                     continue
                 ent = _extract_hrb_game_entry(g, hr_book)
-                hrb_game_map.setdefault(sport_lbl, []).append(ent)
+                if not do_primetime_refresh:
+                    hrb_game_map.setdefault(sport_lbl, []).append(ent)
 
                 commence = g.get("commence_time", "")
                 event_id = g.get("id")
@@ -828,7 +950,6 @@ def _fetch_hrb_bulk_and_prop_overlay(now_utc, cutoff_utc, est_today_str):
                             c_est_str = c_dt.astimezone(datetime.timezone(datetime.timedelta(hours=-5))).strftime("%Y-%m-%d")
                             is_today_est = (c_est_str == est_today_str)
                             slot_tag, time_est_str = _format_est_slot_and_time(commence)
-                            # Prioritize today's EST slate & competitive/primetime games first
                             sp_abs = abs(ent["h_sp"]) if ent["h_sp"] is not None else 9.0
                             prio = (100 if is_today_est else 0) + (20 if "WINDOW 5" in slot_tag else 0) - sp_abs
                             todays_evs.append((prio, event_id, away, home, slot_tag, time_est_str, is_today_est))
@@ -841,8 +962,42 @@ def _fetch_hrb_bulk_and_prop_overlay(now_utc, cutoff_utc, est_today_str):
         except Exception as exc:
             fetch_errors.append(f"- [{sport_key}] Odds fetch error: {exc}")
 
-    # Phase 2: Credit-safe per-event 1H & Player Prop fetch (ONLY when rem_quota > 80 so bulk game lines never dry up)
-    if rem_quota is not None and rem_quota > 80:
+    if do_primetime_refresh:
+        bulk_cache = list(existing_by_sport.values())
+        hrb_game_map = _rebuild_hrb_game_map_from_bulk(bulk_cache)
+        cache["bulk_cache"] = [list(x) for x in bulk_cache]
+        cache["last_primetime_fetch_utc"] = now_utc.isoformat()
+        if rem_quota is not None:
+            cache["remaining_credits"] = rem_quota
+        _save_odds_api_cache(cache)
+        odds_api_meta = {"cached": False, "cache_age_min": 0, "mode": "primetime"}
+    else:
+        if bulk_cache:
+            cache = {
+                "month": cur_month_utc,
+                "est_date": est_today_str,
+                "last_full_fetch_utc": now_utc.isoformat(),
+                "last_primetime_fetch_utc": "",
+                "remaining_credits": rem_quota,
+                "bulk_cache": [list(x) for x in bulk_cache],
+            }
+            _save_odds_api_cache(cache)
+            odds_api_meta = {"cached": False, "cache_age_min": 0, "mode": "morning"}
+        elif quota_exhausted:
+            cache = {
+                "month": cur_month_utc,
+                "est_date": est_today_str,
+                "last_full_fetch_utc": now_utc.isoformat(),
+                "last_primetime_fetch_utc": "",
+                "remaining_credits": 0,
+                "bulk_cache": [],
+            }
+            _save_odds_api_cache(cache)
+            odds_api_meta = {"cached": False, "cache_age_min": 0, "mode": "exhausted"}
+
+    # Phase 2: Per-event 1H & Player Props on The Odds API ONLY when OddsPapi is NOT configured
+    # (when ODDSPAPI_API_KEY is set, hybrid mode fetches all 1H & player props from OddsPapi to save 45-75 cr/run)
+    if not ODDSPAPI_API_KEY and rem_quota is not None and rem_quota > 80:
         for sport_key, sport_lbl, todays_evs in per_sport_prop_candidates:
             if rem_quota <= 80:
                 break
@@ -902,7 +1057,7 @@ def _fetch_hrb_bulk_and_prop_overlay(now_utc, cutoff_utc, est_today_str):
                 except Exception:
                     continue
 
-    return hrb_game_map, hrb_prop_map, bulk_cache, prop_event_cache, rem_quota, fetch_errors
+    return hrb_game_map, hrb_prop_map, bulk_cache, prop_event_cache, rem_quota, fetch_errors, odds_api_meta
 
 
 def fetch_hardrock_odds_and_props():
@@ -913,34 +1068,53 @@ def fetch_hardrock_odds_and_props():
     est_today_str = now_utc.astimezone(datetime.timezone(datetime.timedelta(hours=-5))).strftime("%Y-%m-%d")
     pillar_weights, _ = quant_signals.load_shadow_pillar_weights()
 
-    # 1. Fetch live Hard Rock Bet bulk game lines & credit-safe player props FIRST (0 duplicate API calls)
+    # 1. Fetch live Hard Rock Bet bulk game lines (cached 1x/day morning + pace-guarded 5PM primetime refresh)
     #    so every ESPN quant matchup, total, and player prop is scored & priced on ACTUAL Hard Rock Bet odds.
-    hrb_game_map, hrb_prop_map, bulk_cache, prop_event_cache, rem_quota, fetch_errors = _fetch_hrb_bulk_and_prop_overlay(
+    hrb_game_map, hrb_prop_map, bulk_cache, prop_event_cache, rem_quota, fetch_errors, odds_api_meta = _fetch_hrb_bulk_and_prop_overlay(
         now_utc, cutoff_utc, est_today_str
     )
     provider = "the-odds-api"
     oddspapi_meta = None
     primary_error = ""
 
-    # 1b. Automatic $0 OddsPapi v4 fallback when The Odds API is disabled, at 0 credits, or returns 0 games
-    if not hrb_game_map and not bulk_cache and ODDSPAPI_API_KEY:
-        primary_error = fetch_errors[0].lstrip("- ").strip() if fetch_errors else ""
-        op_games, op_props, op_bulk, op_prop_evs, op_meta, op_errors = oddspapi_client.fetch_oddspapi_bulk_and_prop_overlay(
-            api_key=ODDSPAPI_API_KEY,
-            now_utc=now_utc,
-            cutoff_utc=cutoff_utc,
-            est_today_str=est_today_str,
-            extract_hrb_entry_fn=_extract_hrb_game_entry,
-            format_slot_fn=_format_est_slot_and_time,
-        )
-        provider = "oddspapi"
-        oddspapi_meta = op_meta
-        hrb_game_map = op_games
-        hrb_prop_map = op_props
-        bulk_cache = op_bulk
-        prop_event_cache = op_prop_evs
-        rem_quota = op_meta.get("remaining_requests") if isinstance(op_meta, dict) else None
-        fetch_errors = op_errors
+    # 1b. Hybrid Split & Fallback with $0 OddsPapi v4:
+    #     - When The Odds API succeeded for bulk game lines AND OddsPapi is configured, pull 1H + Player Props
+    #       from OddsPapi (1 req/fixture vs 7-8 Odds API credits/game) while keeping The Odds API's 6-book bulk lines.
+    #     - When The Odds API is disabled, at 0 credits, or returned 0 games, fall back fully to OddsPapi.
+    if ODDSPAPI_API_KEY:
+        if not hrb_game_map and not bulk_cache:
+            primary_error = fetch_errors[0].lstrip("- ").strip() if fetch_errors else ""
+            op_games, op_props, op_bulk, op_prop_evs, op_meta, op_errors = oddspapi_client.fetch_oddspapi_bulk_and_prop_overlay(
+                api_key=ODDSPAPI_API_KEY,
+                now_utc=now_utc,
+                cutoff_utc=cutoff_utc,
+                est_today_str=est_today_str,
+                extract_hrb_entry_fn=_extract_hrb_game_entry,
+                format_slot_fn=_format_est_slot_and_time,
+            )
+            provider = "oddspapi"
+            oddspapi_meta = op_meta
+            hrb_game_map = op_games
+            hrb_prop_map = op_props
+            bulk_cache = op_bulk
+            prop_event_cache = op_prop_evs
+            rem_quota = op_meta.get("remaining_requests") if isinstance(op_meta, dict) else None
+            fetch_errors = op_errors
+        elif not prop_event_cache:
+            _op_games, op_props, _op_bulk, op_prop_evs, op_meta, op_errors = oddspapi_client.fetch_oddspapi_bulk_and_prop_overlay(
+                api_key=ODDSPAPI_API_KEY,
+                now_utc=now_utc,
+                cutoff_utc=cutoff_utc,
+                est_today_str=est_today_str,
+                extract_hrb_entry_fn=_extract_hrb_game_entry,
+                format_slot_fn=_format_est_slot_and_time,
+            )
+            provider = "hybrid"
+            oddspapi_meta = op_meta
+            hrb_prop_map = op_props
+            prop_event_cache = op_prop_evs
+            if op_errors:
+                fetch_errors.extend(op_errors)
 
     # 2. Run ESPN Quantitative & Marquee/Primetime Detector with Live Hard Rock Bet Odds Overlay
     overlay_stats = {"games_matched": 0, "props_matched": 0}
@@ -962,10 +1136,24 @@ def fetch_hardrock_odds_and_props():
             f"{overlay_stats['games_matched']}/{hrb_total_games} games matched, "
             f"{overlay_stats['props_matched']}/{len(hrb_prop_map)} props matched]"
         )
+    elif provider == "hybrid" and isinstance(oddspapi_meta, dict):
+        quota_str = str(rem_quota) if rem_quota is not None else "unknown"
+        oa_cache_tag = f" cached {odds_api_meta.get('cache_age_min', 0)}m" if odds_api_meta.get("cached") else (
+            " primetime refresh" if odds_api_meta.get("mode") == "primetime" else ""
+        )
+        op_rem = oddspapi_meta.get("remaining_requests")
+        op_lim = oddspapi_meta.get("monthly_limit", oddspapi_client.ODDSPAPI_MONTHLY_LIMIT)
+        op_cache_tag = f" cached {oddspapi_meta.get('cache_age_min', 0)}m" if oddspapi_meta.get("cached") else ""
+        quota_banner = (
+            f"- [HYBRID QUOTA: OddsAPI {quota_str} cr{oa_cache_tag} + OddsPapi {op_rem}/{op_lim} req{op_cache_tag} | "
+            f"HRB Live Overlay: {overlay_stats['games_matched']}/{hrb_total_games} games matched, "
+            f"{overlay_stats['props_matched']}/{len(hrb_prop_map)} props matched]"
+        )
     else:
         quota_str = str(rem_quota) if rem_quota is not None else ("disabled" if not ODDS_API_KEY else "unknown")
+        oa_cache_tag = f" cached {odds_api_meta.get('cache_age_min', 0)}m" if odds_api_meta.get("cached") else ""
         quota_banner = (
-            f"- [ODDS API QUOTA: {quota_str} remaining | HRB Live Overlay: "
+            f"- [ODDS API QUOTA: {quota_str} remaining{oa_cache_tag} | HRB Live Overlay: "
             f"{overlay_stats['games_matched']}/{hrb_total_games} games matched, "
             f"{overlay_stats['props_matched']}/{len(hrb_prop_map)} props matched]"
         )
@@ -981,6 +1169,8 @@ def fetch_hardrock_odds_and_props():
             "odds_api_configured": bool(ODDS_API_KEY),
             "oddspapi_configured": bool(ODDSPAPI_API_KEY),
             "remaining_credits": rem_quota,
+            "odds_api_cached": bool(odds_api_meta.get("cached")) if isinstance(odds_api_meta, dict) else False,
+            "odds_api_mode": odds_api_meta.get("mode", "") if isinstance(odds_api_meta, dict) else "",
             "oddspapi_requests_used": int(oddspapi_meta.get("requests_used", 0)) if isinstance(oddspapi_meta, dict) else None,
             "oddspapi_monthly_limit": int(oddspapi_meta.get("monthly_limit", oddspapi_client.ODDSPAPI_MONTHLY_LIMIT)) if isinstance(oddspapi_meta, dict) else None,
             "oddspapi_cached": bool(oddspapi_meta.get("cached")) if isinstance(oddspapi_meta, dict) else False,
