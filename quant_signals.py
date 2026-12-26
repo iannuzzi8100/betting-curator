@@ -337,9 +337,12 @@ def extract_season_net_differential(sum_data, home_comp, away_comp, label, a_abb
             st_map = {}
             for st in (ent.get("stats") or []):
                 k = str(st.get("name") or st.get("abbreviation") or "").lower()
-                if st.get("value") is not None:
+                raw_v = st.get("value")
+                if raw_v is None:
+                    raw_v = str(st.get("displayValue") or "").replace("+", "").strip()
+                if raw_v is not None and raw_v != "":
                     try:
-                        st_map[k] = float(st["value"])
+                        st_map[k] = float(raw_v)
                     except Exception:
                         pass
             gp = st_map.get("gamesplayed") or st_map.get("gp") or (st_map.get("wins", 0) + st_map.get("losses", 0))
@@ -347,14 +350,22 @@ def extract_season_net_differential(sum_data, home_comp, away_comp, label, a_abb
                 abbr_map[t_ab] = st_map["avgpointsdifferential"]
             elif "differential" in st_map and gp and gp > 0:
                 abbr_map[t_ab] = st_map["differential"] / gp
+            elif "diff" in st_map and gp and gp > 0:
+                abbr_map[t_ab] = st_map["diff"] / gp
             elif "pointdifferential" in st_map and gp and gp > 0:
                 abbr_map[t_ab] = st_map["pointdifferential"] / gp
+            elif "goaldifferential" in st_map and gp and gp > 0:
+                abbr_map[t_ab] = st_map["goaldifferential"] / gp
             elif "pointsfor" in st_map and "pointsagainst" in st_map and gp and gp > 0:
                 abbr_map[t_ab] = (st_map["pointsfor"] - st_map["pointsagainst"]) / gp
+            elif "goalsfor" in st_map and "goalsagainst" in st_map and gp and gp > 0:
+                abbr_map[t_ab] = (st_map["goalsfor"] - st_map["goalsagainst"]) / gp
             if "avgpointsfor" in st_map and "avgpointsagainst" in st_map:
                 tot_pace_map[t_ab] = st_map["avgpointsfor"] + st_map["avgpointsagainst"]
             elif "pointsfor" in st_map and "pointsagainst" in st_map and gp and gp > 0:
                 tot_pace_map[t_ab] = (st_map["pointsfor"] + st_map["pointsagainst"]) / gp
+            elif "goalsfor" in st_map and "goalsagainst" in st_map and gp and gp > 0:
+                tot_pace_map[t_ab] = (st_map["goalsfor"] + st_map["goalsagainst"]) / gp
 
     if str(a_abbr).upper() in abbr_map:
         a_diff = round(abbr_map[str(a_abbr).upper()], 2)
@@ -540,11 +551,18 @@ def fetch_moneypuck_nhl(now_est=None):
     headers = {"User-Agent": "Mozilla/5.0 (compatible; BettingCurator/2.0)"}
 
     mp_to_espn = {
-        "L.A": "LAK",
-        "N.J": "NJD",
-        "S.J": "SJS",
-        "T.B": "TBL",
-        "ARI": "UTA",
+        "L.A": ("LAK", "LA"),
+        "LAK": ("LA",),
+        "N.J": ("NJD", "NJ"),
+        "NJD": ("NJ",),
+        "S.J": ("SJS", "SJ"),
+        "SJS": ("SJ",),
+        "T.B": ("TBL", "TB"),
+        "TBL": ("TB",),
+        "WSH": ("WAS",),
+        "WAS": ("WSH",),
+        "ARI": ("UTA",),
+        "UTA": ("ARI",),
     }
 
     # 1. Teams 5v5 Expected Goals %
@@ -569,8 +587,8 @@ def fetch_moneypuck_nhl(now_est=None):
                     ga = float(row.get("goalsAgainst", 0) or 0)
                     rec = {"xgf_pct": round(xgf, 1), "gf": gf, "ga": ga}
                     out["teams"][ab] = rec
-                    if ab in mp_to_espn:
-                        out["teams"][mp_to_espn[ab]] = rec
+                    for alias in mp_to_espn.get(ab, ()):
+                        out["teams"][alias] = rec
                 except Exception:
                     continue
             if out["teams"]:
@@ -631,7 +649,7 @@ PILLAR_PATTERNS = {
 }
 
 PROVEN_WINNING_PILLAR_RE = re.compile(
-    r"(?:HRB Stale Line|Major L5 Form|L5 Edge|Hot L5|L5 Total Pace|Sharp Steam|Sharp Total Steam|Sharp Under Steam)",
+    r"(?:HRB Stale Line|Major L5 Form|L5 Edge|Hot L5|L5 Total Pace|Sharp Steam|Sharp Total Steam|Sharp Under Steam|Vs\s+[A-Z0-9]+\s+(?:0d-Rest B2B|3-in-4 Fatigue))",
     flags=re.I,
 )
 SHARP_PROP_BACKED_RE = re.compile(
@@ -660,26 +678,42 @@ def classify_pick_market_type(pick_txt):
     return "Other"
 
 
-def get_min_conf_floor(pick_txt, reasons_txt="", is_prop=False, is_sharp_prop=False):
+def get_min_conf_floor(pick_txt, reasons_txt="", is_prop=False, is_sharp_prop=False, sport=""):
     """
-    Data-calibrated real-money confidence floor from the 456-play Shadow Grading Log:
-    - Player Props: 80% when backed by live Pinnacle / HRB Stale Line sharp discrepancy, else 86% strict floor
-      (all 65-85% props continue to be shadow-logged for ongoing calibration).
-    - Spreads & Game Totals: 74% when backed by >= 1 of the 3 proven winning pillars
-      (HRB Stale Line, L5 Form/Pace, or Sharp Steam — excluding chased steam), else 78%.
+    Data-calibrated real-money confidence floor from the 1,794-play Shadow Grading Log:
+    - NHL Player Props: strict 86% floor (shadow 49.0%, -7.3% ROI; real NHL -56.1% ROI).
+    - Other Player Props: 80% when backed by live Pinnacle / HRB Stale Line sharp discrepancy, else 86%.
+    - NBA Moneylines: strict 84% floor (shadow 50.0%, -11.9% ROI vs NBA Spreads 59.6%, +13.3% ROI).
+    - CFB (Spreads/Totals/ML): minimum 80% floor (shadow 45.6%, -13.5% ROI).
+    - Spreads & Game Totals: 74% when backed by >= 1 proven winning pillar
+      (HRB Stale Line, L5 Form/Pace, Sharp Steam, or Vs-Opponent B2B/3-in-4 Fatigue — excluding chased steam), else 78%.
     - Moneylines & Other: 78%.
     """
     mkt = "Player Prop" if is_prop else classify_pick_market_type(pick_txt)
     r_blob = str(reasons_txt or "")
+    sp = str(sport or "").strip().upper()
+    if not sp:
+        m_sp = re.search(r"[\(\[]\s*(NHL|NBA|NFL|CFB|NCAAF|NCAAM|NCAAB|CBB|EPL|UCL|UEL|LALIGA|SERIEA|BUNDESLIGA|LIGUE1)\b", f"{pick_txt} {r_blob}", flags=re.I)
+        if m_sp:
+            sp = m_sp.group(1).upper()
+    if sp == "NCAAF":
+        sp = "CFB"
+
     if mkt == "Player Prop":
+        if sp == "NHL":
+            return 86
         has_sharp_edge = bool(is_sharp_prop) or bool(SHARP_PROP_BACKED_RE.search(r_blob))
         return 80 if has_sharp_edge else 86
+
+    if mkt == "Moneyline" and sp == "NBA":
+        return 84
+
     if mkt in ("Spread", "Game Total"):
         is_chased = bool(re.search(r"Chased|ALREADY STEAMED|DO NOT CHASE", r_blob, flags=re.I))
-        if not is_chased and PROVEN_WINNING_PILLAR_RE.search(r_blob):
-            return 74
-        return 78
-    return 78
+        base_floor = 74 if (not is_chased and PROVEN_WINNING_PILLAR_RE.search(r_blob)) else 78
+        return max(base_floor, 80) if sp == "CFB" else base_floor
+
+    return 80 if sp == "CFB" else 78
 
 
 def _parse_shadow_clv(row):
