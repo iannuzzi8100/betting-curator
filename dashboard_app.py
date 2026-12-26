@@ -1387,6 +1387,35 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       color: #93c5fd;
       box-shadow: inset 0 0 0 1px rgba(59, 130, 246, 0.45);
     }
+    .chart-range-btn.milestone-toggle {
+      margin-left: 2px;
+      border-left: 1px solid rgba(148, 163, 184, 0.2);
+      border-radius: 7px;
+    }
+    .chart-range-btn.milestone-toggle.active {
+      background: rgba(251, 191, 36, 0.16);
+      color: #fde68a;
+      box-shadow: inset 0 0 0 1px rgba(251, 191, 36, 0.42);
+    }
+    .chart-milestones-legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin: 8px 0 2px 0;
+    }
+    .milestone-chip {
+      font-size: 0.69rem;
+      color: #cbd5e1;
+      background: rgba(30, 27, 18, 0.65);
+      border: 1px solid rgba(251, 191, 36, 0.28);
+      border-radius: 6px;
+      padding: 3px 7px;
+      line-height: 1.3;
+    }
+    .milestone-chip strong {
+      color: #fde68a;
+      margin-right: 4px;
+    }
     .chart-kpi-strip {
       display: grid;
       grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -2137,6 +2166,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <button type="button" class="chart-range-btn" id="eq-tab-7d" onclick="event.stopPropagation(); setEquityRange('7d')">7D</button>
             <button type="button" class="chart-range-btn" id="eq-tab-30d" onclick="event.stopPropagation(); setEquityRange('30d')">30D</button>
             <button type="button" class="chart-range-btn" id="eq-tab-all" onclick="event.stopPropagation(); setEquityRange('all')">All</button>
+            <button type="button" class="chart-range-btn milestone-toggle active" id="eq-milestones-btn" onclick="event.stopPropagation(); toggleEquityMilestones()" title="Toggle major strategy change markers">Changes</button>
           </div>
         </div>
         <div class="chart-kpi-strip" style="cursor:pointer;" onclick="openAnalyticsModal()">
@@ -2160,6 +2190,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <div class="chart-wrap">
           <canvas id="equityChart"></canvas>
         </div>
+        <div class="chart-milestones-legend" id="eq-milestones-legend" style="display:none;"></div>
         <button type="button" class="chart-footer-cta" onclick="openAnalyticsModal()">
           <span>Sport &amp; Market ROI Breakdown</span>
           <span>View Analytics &rarr;</span>
@@ -4362,7 +4393,22 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       renderEquityChart(data);
     }
 
+    const STRATEGY_MILESTONES = [
+      { date: "2026-11-25", short: "11/25 Kelly", detail: "Half-Kelly Sizing + Shadow Grading" },
+      { date: "2026-11-27", short: "11/27 Quant v2", detail: "Quant Signals v2 + 78% Gate" },
+      { date: "2026-12-02", short: "12/02 Determ.", detail: "Deterministic-First Engine + Totals/Props" },
+      { date: "2026-12-08", short: "12/08 HRB+Pin", detail: "Live HRB vs Pinnacle +EV + OddsPapi" },
+      { date: "2026-12-14", short: "12/14 ShadowCal", detail: "Shadow-Calibrated Weights + 74% Spreads/Totals" },
+      { date: "2026-12-26", short: "12/26 Hybrid+Cut", detail: "Hybrid Odds API + Bleeder Cuts & B2B Pillar" },
+    ];
     let equityChartRange = "15b";
+    let showEquityMilestones = true;
+    function toggleEquityMilestones() {
+      showEquityMilestones = !showEquityMilestones;
+      const btn = document.getElementById("eq-milestones-btn");
+      if (btn) btn.classList.toggle("active", showEquityMilestones);
+      if (currentData) renderEquityChart(currentData);
+    }
     function setEquityRange(rangeKey) {
       equityChartRange = rangeKey || "15b";
       ["15b", "30b", "7d", "30d", "all"].forEach(k => {
@@ -4462,6 +4508,36 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
       const values = sliced.map(p => p.bankroll);
       const labels = sliced.map(p => p.label);
+
+      // Map major strategy milestones onto the currently visible chart window
+      const visibleMilestones = [];
+      const milestoneByIdx = {};
+      const datedPts = sliced.filter(p => p.date);
+      if (datedPts.length > 0) {
+        const minVisDate = datedPts[0].date;
+        const maxVisDate = datedPts[datedPts.length - 1].date;
+        STRATEGY_MILESTONES.forEach(m => {
+          if (m.date < minVisDate || m.date > maxVisDate) return;
+          const idx = sliced.findIndex((p, i) => i > 0 && p.date && p.date >= m.date);
+          if (idx > 0 && !milestoneByIdx[idx]) {
+            const entry = { ...m, idx };
+            visibleMilestones.push(entry);
+            milestoneByIdx[idx] = entry;
+          }
+        });
+      }
+      const legEl = document.getElementById("eq-milestones-legend");
+      if (legEl) {
+        if (showEquityMilestones && visibleMilestones.length > 0) {
+          legEl.style.display = "flex";
+          legEl.innerHTML = visibleMilestones
+            .map(m => `<span class="milestone-chip"><strong>${esc(m.short)}</strong> ${esc(m.detail)}</span>`)
+            .join("");
+        } else {
+          legEl.style.display = "none";
+          legEl.innerHTML = "";
+        }
+      }
       const startVal = values[0];
       const endVal = values[values.length - 1];
       const peakVal = Math.max(...values);
@@ -4559,6 +4635,50 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             c.fillStyle = "#cbd5e1";
             c.textBaseline = "middle";
             c.fillText(baselineLabel, pillX + 5, pillY + pillH / 2);
+          }
+
+          // 1b. Vertical Major Strategy Change Markers
+          const dsMeta = chart.getDatasetMeta(0);
+          if (showEquityMilestones && visibleMilestones.length > 0 && dsMeta && dsMeta.data) {
+            const rowRight = [chartArea.left, chartArea.left];
+            c.font = "600 9.5px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+            visibleMilestones.forEach(m => {
+              const ptEl = dsMeta.data[m.idx];
+              if (!ptEl || !isFinite(ptEl.x)) return;
+              const xPos = ptEl.x;
+              c.beginPath();
+              c.setLineDash([3, 3]);
+              c.strokeStyle = "rgba(251, 191, 36, 0.48)";
+              c.lineWidth = 1.15;
+              c.moveTo(xPos, chartArea.top + 2);
+              c.lineTo(xPos, chartArea.bottom);
+              c.stroke();
+              c.setLineDash([]);
+
+              const txtW = c.measureText(m.short).width;
+              const pillW = txtW + 8;
+              const pillH = 15;
+              const pillX = Math.max(chartArea.left + 2, Math.min(chartArea.right - pillW - 2, xPos - pillW / 2));
+              let rowIdx = 0;
+              if (pillX < rowRight[0] + 4) {
+                rowIdx = pillX >= rowRight[1] + 4 ? 1 : -1;
+              }
+              if (rowIdx >= 0) {
+                const pillY = chartArea.top + 3 + rowIdx * (pillH + 3);
+                rowRight[rowIdx] = pillX + pillW;
+                c.fillStyle = "rgba(30, 27, 18, 0.90)";
+                c.strokeStyle = "rgba(251, 191, 36, 0.50)";
+                c.lineWidth = 0.9;
+                c.beginPath();
+                if (typeof c.roundRect === "function") c.roundRect(pillX, pillY, pillW, pillH, 4);
+                else c.rect(pillX, pillY, pillW, pillH);
+                c.fill();
+                c.stroke();
+                c.fillStyle = "#fde68a";
+                c.textBaseline = "middle";
+                c.fillText(m.short, pillX + 4, pillY + pillH / 2);
+              }
+            });
           }
 
           // 2. Vertical Scrub / Hover Crosshair Guide
@@ -4674,6 +4794,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                   if (pt.selection) {
                     const cleanSel = stripEmojis(String(pt.selection)).trim();
                     lines.push(cleanSel.length > 44 ? cleanSel.slice(0, 41) + "..." : cleanSel);
+                  }
+                  const msHit = milestoneByIdx[item.dataIndex];
+                  if (msHit) {
+                    lines.push(`Change: ${msHit.detail}`);
                   }
                   return lines;
                 }
