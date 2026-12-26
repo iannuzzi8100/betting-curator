@@ -2135,6 +2135,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <button type="button" class="chart-range-btn active" id="eq-tab-15b" onclick="event.stopPropagation(); setEquityRange('15b')">15B</button>
             <button type="button" class="chart-range-btn" id="eq-tab-30b" onclick="event.stopPropagation(); setEquityRange('30b')">30B</button>
             <button type="button" class="chart-range-btn" id="eq-tab-7d" onclick="event.stopPropagation(); setEquityRange('7d')">7D</button>
+            <button type="button" class="chart-range-btn" id="eq-tab-30d" onclick="event.stopPropagation(); setEquityRange('30d')">30D</button>
             <button type="button" class="chart-range-btn" id="eq-tab-all" onclick="event.stopPropagation(); setEquityRange('all')">All</button>
           </div>
         </div>
@@ -4364,7 +4365,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     let equityChartRange = "15b";
     function setEquityRange(rangeKey) {
       equityChartRange = rangeKey || "15b";
-      ["15b", "30b", "7d", "all"].forEach(k => {
+      ["15b", "30b", "7d", "30d", "all"].forEach(k => {
         const btn = document.getElementById(`eq-tab-${k}`);
         if (btn) btn.classList.toggle("active", k === equityChartRange);
       });
@@ -4436,6 +4437,24 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           sliced = enriched.slice(Math.max(0, enriched.length - 11));
           rangeSubtitle = `Recent 7-day window (${Math.max(0, sliced.length - 1)} settled bets)`;
         }
+      } else if (equityChartRange === "30d") {
+        const todayStr = String((data && data.today) || "").trim();
+        let cutoffStr = "";
+        if (/^\d{4}-\d{2}-\d{2}$/.test(todayStr)) {
+          const d0 = new Date(`${todayStr}T12:00:00Z`);
+          d0.setUTCDate(d0.getUTCDate() - 29);
+          cutoffStr = d0.toISOString().slice(0, 10);
+        }
+        const firstIdx = cutoffStr ? enriched.findIndex((p, i) => i > 0 && p.date && p.date >= cutoffStr) : -1;
+        if (firstIdx > 0) {
+          sliced = enriched.slice(Math.max(0, firstIdx - 1));
+          const betCnt = Math.max(0, sliced.length - 1);
+          rangeSubtitle = `Last 30 days (${betCnt} settled bet${betCnt === 1 ? "" : "s"})`;
+        } else {
+          sliced = enriched;
+          const betCnt = Math.max(0, sliced.length - 1);
+          rangeSubtitle = `Last 30 days (${betCnt} settled bet${betCnt === 1 ? "" : "s"})`;
+        }
       } else {
         const totalBets = Math.max(0, enriched.length - 1);
         rangeSubtitle = `$100.00 Start • ${totalBets} settled bet${totalBets === 1 ? "" : "s"}`;
@@ -4461,7 +4480,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         if (rLow === "lost" || p.net_pl < -0.005) return "#f43f5e";
         return "#94a3b8";
       });
-      const pointRadii = sliced.map((p, idx) => (idx === 0 ? Math.max(2.0, baseDotR - 1.2) : baseDotR));
+      const hideAllDots = equityChartRange === "all";
+      const pointRadii = hideAllDots
+        ? 0
+        : sliced.map((p, idx) => (idx === 0 ? Math.max(2.0, baseDotR - 1.2) : baseDotR));
       const lastDotColor = pointColors[pointColors.length - 1] || (isUp ? "#10b981" : "#f43f5e");
       const lastGlowColor = lastDotColor === "#10b981"
         ? "rgba(16, 185, 129, 0.36)"
@@ -4605,7 +4627,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             pointHoverRadius: 6,
             pointBackgroundColor: pointColors,
             pointBorderColor: "#0b1220",
-            pointBorderWidth: 1.2,
+            pointBorderWidth: hideAllDots ? 0 : 1.2,
             pointHoverBackgroundColor: pointColors,
             pointHoverBorderColor: "#f8fafc",
             pointHoverBorderWidth: 2,
