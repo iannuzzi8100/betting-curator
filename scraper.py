@@ -541,6 +541,7 @@ def _build_marquee_best_bet_lines(marquee_meta):
                 reasons_txt=c.get("reasons", ""),
                 is_prop=is_p,
                 is_sharp_prop=is_sp,
+                sport=label,
             )
 
         qualified = [c for c in cands if int(c.get("score", 0)) >= _cand_min_floor(c)]
@@ -1384,6 +1385,7 @@ def fetch_hardrock_odds_and_props():
                     best_sharp_game["pick"],
                     reasons_txt=best_sharp_game["reasons"],
                     is_prop=False,
+                    sport=sport_lbl,
                 )
                 sc_v, sc_b, sc_t = _format_confidence_meter(best_sharp_game["score"], min_floor=bg_floor)
                 game_lines.append(
@@ -1489,6 +1491,7 @@ def fetch_hardrock_odds_and_props():
                                 h1_pick,
                                 reasons_txt=", ".join(c_reasons),
                                 is_prop=False,
+                                sport=sport_lbl,
                             )
                             sc_v, sc_b, sc_t = _format_confidence_meter(c_score, min_floor=h1_floor)
                             cm_str = f" [CONFIDENCE METER: {sc_v}% | {sc_b} | {sc_t}]"
@@ -1607,6 +1610,7 @@ def fetch_hardrock_odds_and_props():
                             reasons_txt=", ".join(c_reasons),
                             is_prop=True,
                             is_sharp_prop=True,
+                            sport=sport_lbl,
                         )
                         sc_v, sc_b, sc_t = _format_confidence_meter(c_score, min_floor=sp_floor)
                         cm_str = f" [CONFIDENCE METER: {sc_v}% | {sc_b} | {sc_t}]"
@@ -2394,7 +2398,7 @@ def _compute_matchup_confidence(
             best_pick_label = pick_str
             best_reasons = reasons
 
-    g_floor = quant_signals.get_min_conf_floor(best_pick_label, reasons_txt=", ".join(best_reasons), is_prop=False)
+    g_floor = quant_signals.get_min_conf_floor(best_pick_label, reasons_txt=", ".join(best_reasons), is_prop=False, sport=label)
     final_score, bar, tier = _format_confidence_meter(best_score, min_floor=g_floor)
     return f"[CONFIDENCE METER: {final_score}% | {bar} | {tier} -> Top Play: {best_pick_label} ({', '.join(best_reasons)})]"
 
@@ -3140,16 +3144,20 @@ def fetch_espn_quant_matchups_and_props(
                 # NHL Probable / Confirmed Starting Goalies + Season SV% & GAA + MoneyPuck 5v5 xGF% & Goalie GSAx
                 if label == "NHL":
                     goalie_stats_lookup = {}
-                    g_block = sum_data.get("goalies", {})
-                    for side_key in ("homeTeam", "awayTeam"):
-                        for g_ath in g_block.get(side_key, {}).get("athletes", []):
-                            gid = str(g_ath.get("id", ""))
-                            st_map = {s.get("abbreviation"): s.get("displayValue") for s in g_ath.get("statistics", [])}
-                            goalie_stats_lookup[gid] = (
-                                g_ath.get("displayName", ""),
-                                st_map.get("SV%", "N/A"),
-                                st_map.get("GAA", "N/A"),
-                            )
+                    g_block = sum_data.get("goalies")
+                    if isinstance(g_block, dict):
+                        for side_key in ("homeTeam", "awayTeam"):
+                            side_obj = g_block.get(side_key)
+                            if not isinstance(side_obj, dict):
+                                continue
+                            for g_ath in side_obj.get("athletes") or []:
+                                gid = str(g_ath.get("id", ""))
+                                st_map = {s.get("abbreviation"): s.get("displayValue") for s in g_ath.get("statistics") or []}
+                                goalie_stats_lookup[gid] = (
+                                    g_ath.get("displayName", ""),
+                                    st_map.get("SV%", "N/A"),
+                                    st_map.get("GAA", "N/A"),
+                                )
 
                     goalie_notes = []
                     parsed_goalies = {}
@@ -3418,7 +3426,7 @@ def fetch_espn_quant_matchups_and_props(
                 )
 
             if tot_score >= 60 and tot_pick:
-                t_floor = quant_signals.get_min_conf_floor(tot_pick, reasons_txt=", ".join(tot_reasons), is_prop=False)
+                t_floor = quant_signals.get_min_conf_floor(tot_pick, reasons_txt=", ".join(tot_reasons), is_prop=False, sport=label)
                 ts_val, ts_bar, ts_tier = _format_confidence_meter(tot_score, min_floor=t_floor)
                 quant_games.append(
                     f"- [{label} TOTAL QUANT] {slot_tag} ({time_est_str}) {matchup} {rec_str} -> {' | '.join(odds_summary)} -> "
@@ -3668,6 +3676,7 @@ def fetch_espn_quant_matchups_and_props(
                             reasons_txt=p_reasons_str,
                             is_prop=True,
                             is_sharp_prop=p_is_sharp,
+                            sport=label,
                         )
                         ps_val, ps_bar, ps_tier = _format_confidence_meter(p_score, min_floor=p_floor)
                         clean_pn = prop_name.replace("Total ", "")

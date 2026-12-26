@@ -642,6 +642,7 @@ def _filter_and_size_gemini_slate(txt, ledger_meta, intel_text=""):
             reasons_txt=sublines_blob,
             is_prop=is_prop_pick,
             is_sharp_prop=is_sharp_prop_pick,
+            sport=sport,
         )
         if conf_pct is not None and conf_pct < min_req_conf:
             dropped_cnt += 1
@@ -785,6 +786,7 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
             pick_str,
             reasons_txt=f"{reasons_str} {rest_body}",
             is_prop=mq_is_prop,
+            sport=league,
         )
         if conf_pct < mq_min_conf:
             continue
@@ -887,6 +889,7 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
                 reasons_txt=f"{reasons_str} {rest_body}",
                 is_prop=True,
                 is_sharp_prop=False,
+                sport=league,
             )
             if conf_pct < prop_min_conf:
                 continue
@@ -969,6 +972,7 @@ def _build_deterministic_curated_slate(today_str, slate_header_tag, intel_text, 
             reasons_txt=f"{reasons_str} {rest_body}",
             is_prop=is_sharp_prop_q,
             is_sharp_prop=is_sharp_prop_q,
+            sport=league,
         )
         if conf_pct < req_conf:
             continue
