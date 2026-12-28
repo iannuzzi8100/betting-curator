@@ -1,11 +1,7 @@
 {
-  "updated_at": "2026-12-24 02:14 PM EST",
-  "primary_model": "gemini-3.8-flash",
+  "updated_at": "2026-12-28 05:58 PM EST",
+  "primary_model": "gemini-3.5-flash-lite",
   "verified_flash_models": [
-    "gemini-3.8-flash",
-    "gemini-3.7-flash",
-    "gemini-3.6-flash",
-    "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite"
   ],
@@ -22,10 +18,10 @@
     "gemini-omni-flash-preview"
   ],
   "probe_results": {
-    "gemini-3.8-flash": "OK",
-    "gemini-3.7-flash": "OK",
-    "gemini-3.6-flash": "OK",
-    "gemini-3.5-flash": "OK",
+    "gemini-3.8-flash": "503 UNAVAILABLE: 503 UNAVAILABLE. {'error': {'code': 503, 'message': 'This model is currently experiencing high demand. Spikes in demand ",
+    "gemini-3.7-flash": "503 UNAVAILABLE: 503 UNAVAILABLE. {'error': {'code': 503, 'message': 'This model is currently experiencing high demand. Spikes in demand ",
+    "gemini-3.6-flash": "503 UNAVAILABLE: 503 UNAVAILABLE. {'error': {'code': 503, 'message': 'This model is currently experiencing high demand. Spikes in demand ",
+    "gemini-3.5-flash": "503 UNAVAILABLE: 503 UNAVAILABLE. {'error': {'code': 503, 'message': 'This model is currently experiencing high demand. Spikes in demand ",
     "gemini-3.5-flash-lite": "OK",
     "gemini-3.1-flash-lite": "OK",
     "gemini-2.5-flash": "404 NOT_FOUND: 404 NOT_FOUND. {'error': {'code': 404, 'message': 'This model models/gemini-2.5-flash is no longer available to new user",
